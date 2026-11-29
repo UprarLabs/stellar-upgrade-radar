@@ -1,10 +1,40 @@
-# Contributor issue candidates (DRAFTS — NOT PUBLISHED)
+# Contributor issue queue
 
-These are eight proposed contributor issues for the `stellar-upgrade-radar`
-project. They are **local drafts** and must not be published until the MVP and
-its interfaces are stable. **Point estimates below are internal engineering
-estimates only — they are not approved Drips Wave points** and must not be
-presented as such.
+This file mirrors the live GitHub issue queue for `stellar-upgrade-radar`.
+It is kept in sync with the queue by the maintainer (last triage:
+2026-11-29). The GitHub issues are the source of truth — this file is a
+readable index, not a second copy of the issue bodies.
+
+Each open issue carries exactly one complexity label (`trivial` / `medium` /
+`high`, mapping to Drips 100 / 150 / 200 points) and one `area:*` label,
+and every body states scope + acceptance criteria. Issues labelled
+`good first issue` are the best-scoped, self-contained starting points for
+new contributors.
+
+## Open queue (triaged 2026-11-29)
+
+| # | Title | Complexity | Area | Good first issue |
+|---|-------|-----------|------|------------------|
+| 17 | Build a structured regression corpus and a rule-author guide | high | area:docs | |
+| 16 | Add `.upgrade-radar.toml` suppression and baseline mode | high | area:cli | |
+| 15 | Publish a reusable GitHub Action for upgrade-readiness checks | medium | area:ci | |
+| 14 | Detect stellar-xdr feature-flag use and verify decoder arm coverage (SUR-1003) | medium | area:rules | |
+| 13 | Extend SUR-1001 to strkey-decoding call sites and prove M-address handling is not conflated | medium | area:rules | |
+| 12 | Version the JSON report and publish a JSON Schema | medium | area:report | ✅ |
+| 11 | Formalize the protocol source registry as a versioned, testable data file | medium | area:sources | |
+| 10 | SARIF: partialFingerprints uniqueness for same-line findings is untested | trivial | area:sarif | ✅ |
+| 9 | SUR-1002: Rust Cargo.lock search bound is undocumented and untested at the boundary | medium | area:dependencies | ✅ |
+| 8 | Tests: binary-file detection boundary (8 KiB NUL window) is untested | trivial | area:tests | ✅ |
+| 7 | SUR-1002: JavaScript lockfile search bound is undocumented and untested at the boundary | medium | area:dependencies | |
+| 5 | SUR-1002: JavaScript rule does not distinguish dependencies from devDependencies/peerDependencies | medium | area:dependencies | |
+| 3 | SUR-1003: ignore braces inside string/char literals when counting blocks | high | area:parser | |
+| 2 | SUR-1003: detect multiline match arms where pattern and `=>` are on different lines | medium | area:rules | |
+| 1 | SUR-1002: degrade to manual_review when Cargo.lock lists multiple versions of the same crate | medium | area:dependencies | |
+
+Counts: trivial 2, medium 10, high 3; `good first issue` 4 (#8, #9, #10, #12).
+
+Point estimates below are internal engineering estimates only — they are
+not approved Drips Wave points and must not be presented as such.
 
 Each issue lists independent acceptance criteria so a contributor can take it
 as a self-contained task.
@@ -12,6 +42,8 @@ as a self-contained task.
 ---
 
 ## ISSUE 1 — Formalize the protocol source registry
+
+**Live issue:** #11 · **Complexity:** medium · **Area:** area:sources
 
 **Title:** Turn `docs/PROTOCOL-SOURCES.md` into a versioned, testable source registry
 
@@ -35,6 +67,8 @@ Internal estimate: Small (1-2 days).
 ---
 
 ## ISSUE 2 — Stabilize the JSON report schema and add a schema document
+
+**Live issue:** #12 · **Complexity:** medium · **Area:** area:report · **Good first issue**
 
 **Title:** Version the JSON report and publish a JSON Schema
 
@@ -84,6 +118,8 @@ Internal estimate: Medium (2-4 days). — closed.
 
 ## ISSUE 4 — Widen the W-address rule and add negative fixtures
 
+**Live issue:** #13 · **Complexity:** medium · **Area:** area:rules
+
 **Title:** Extend SUR-1001 to strkey-decoding call sites and prove M-address handling is not conflated
 
 **Body:**
@@ -106,6 +142,8 @@ Internal estimate: Small (1-3 days).
 
 ## ISSUE 5 — XDR / CAP-88 analysis: feature-flag and arm coverage
 
+**Live issue:** #14 · **Complexity:** medium · **Area:** area:rules
+
 **Title:** Detect stellar-xdr feature-flag use and verify decoder arm coverage
 
 **Body:**
@@ -125,6 +163,8 @@ Internal estimate: Medium-Large (3-6 days).
 ---
 
 ## ISSUE 6 — GitHub Action integration
+
+**Live issue:** #15 · **Complexity:** medium · **Area:** area:ci
 
 **Title:** Publish a reusable GitHub Action for upgrade-readiness checks
 
@@ -146,6 +186,8 @@ Internal estimate: Small (1-2 days).
 
 ## ISSUE 7 — Baseline and suppression support
 
+**Live issue:** #16 · **Complexity:** high · **Area:** area:cli
+
 **Title:** Add `.upgrade-radar.toml` suppression and baseline mode
 
 **Body:**
@@ -165,6 +207,8 @@ Internal estimate: Medium (2-4 days).
 ---
 
 ## ISSUE 8 — Documentation and regression corpus
+
+**Live issue:** #17 · **Complexity:** high · **Area:** area:docs
 
 **Title:** Build a structured regression corpus and a rule-author guide
 
