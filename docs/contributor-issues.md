@@ -1,37 +1,42 @@
 # Contributor issue queue
 
 This file mirrors the live GitHub issue queue for `stellar-upgrade-radar`.
-It is kept in sync with the queue by the maintainer (last triage:
-2026-11-29). The GitHub issues are the source of truth — this file is a
+It is kept in sync with the queue by the maintainer (last triage: 2026-11-29; re-synced 2026-11-30). The GitHub issues are the source of truth — this file is a
 readable index, not a second copy of the issue bodies.
 
-Each open issue carries exactly one complexity label (`trivial` / `medium` /
-`high`, mapping to Drips 100 / 150 / 200 points) and one `area:*` label,
-and every body states scope + acceptance criteria. Issues labelled
+Each open issue carries one `area:*` label, and every body states scope +
+acceptance criteria. Complexity/points (Trivial 100 / Medium 150 / High 200)
+are set in the Drips app when an issue is added to a Wave — they are not
+GitHub labels on this repo (maintainer decision, 2026-11-29). Issues labelled
 `good first issue` are the best-scoped, self-contained starting points for
 new contributors.
 
-## Open queue (triaged 2026-11-29)
+## Open queue (triaged 2026-11-29; re-synced 2026-11-30)
 
-| # | Title | Complexity | Area | Good first issue |
-|---|-------|-----------|------|------------------|
-| 17 | Build a structured regression corpus and a rule-author guide | high | area:docs | |
-| 16 | Add `.upgrade-radar.toml` suppression and baseline mode | high | area:cli | |
-| 15 | Publish a reusable GitHub Action for upgrade-readiness checks | medium | area:ci | |
-| 14 | Detect stellar-xdr feature-flag use and verify decoder arm coverage (SUR-1003) | medium | area:rules | |
-| 13 | Extend SUR-1001 to strkey-decoding call sites and prove M-address handling is not conflated | medium | area:rules | |
-| 12 | Version the JSON report and publish a JSON Schema | medium | area:report | ✅ |
-| 11 | Formalize the protocol source registry as a versioned, testable data file | medium | area:sources | |
-| 10 | SARIF: partialFingerprints uniqueness for same-line findings is untested | trivial | area:sarif | ✅ |
-| 9 | SUR-1002: Rust Cargo.lock search bound is undocumented and untested at the boundary | medium | area:dependencies | ✅ |
-| 8 | Tests: binary-file detection boundary (8 KiB NUL window) is untested | trivial | area:tests | ✅ |
-| 7 | SUR-1002: JavaScript lockfile search bound is undocumented and untested at the boundary | medium | area:dependencies | |
-| 5 | SUR-1002: JavaScript rule does not distinguish dependencies from devDependencies/peerDependencies | medium | area:dependencies | |
-| 3 | SUR-1003: ignore braces inside string/char literals when counting blocks | high | area:parser | |
-| 2 | SUR-1003: detect multiline match arms where pattern and `=>` are on different lines | medium | area:rules | |
-| 1 | SUR-1002: degrade to manual_review when Cargo.lock lists multiple versions of the same crate | medium | area:dependencies | |
+| # | Title | Area | Good first issue |
+|---|-------|------|------------------|
+| 22 | Add a diff subcommand comparing two JSON scan reports | area:report | |
+| 21 | Generate a protocol-readiness badge from a scan report | area:cli | |
+| 20 | Add opt-in --fix auto-remediation for mechanical SUR-1001 findings | area:cli | |
+| 19 | Multi-protocol packs: data-driven protocol definitions and a --protocol option | area:rules | |
+| 18 | Publish an ecosystem readiness scan: radar results on well-known public Stellar projects | area:docs | |
+| 17 | Build a structured regression corpus and a rule-author guide | area:docs | |
+| 16 | Add `.upgrade-radar.toml` suppression and baseline mode | area:cli | |
+| 15 | Publish a reusable GitHub Action for upgrade-readiness checks | area:ci | |
+| 14 | Detect stellar-xdr feature-flag use and verify decoder arm coverage (SUR-1003) | area:rules | |
+| 13 | Extend SUR-1001 to strkey-decoding call sites and prove M-address handling is not conflated | area:rules | |
+| 12 | Version the JSON report and publish a JSON Schema | area:report | ✅ |
+| 11 | Formalize the protocol source registry as a versioned, testable data file | area:sources | |
+| 10 | SARIF: partialFingerprints uniqueness for same-line findings is untested | area:sarif | ✅ |
+| 9 | SUR-1002: Rust Cargo.lock search bound is undocumented and untested at the boundary | area:dependencies | ✅ |
+| 8 | Tests: binary-file detection boundary (8 KiB NUL window) is untested | area:tests | ✅ |
+| 7 | SUR-1002: JavaScript lockfile search bound is undocumented and untested at the boundary | area:dependencies | |
+| 5 | SUR-1002: JavaScript rule does not distinguish dependencies from devDependencies/peerDependencies | area:dependencies | |
+| 3 | SUR-1003: ignore braces inside string/char literals when counting blocks | area:parser | |
+| 2 | SUR-1003: detect multiline match arms where pattern and `=>` are on different lines | area:rules | |
+| 1 | SUR-1002: degrade to manual_review when Cargo.lock lists multiple versions of the same crate | area:dependencies | |
 
-Counts: trivial 2, medium 10, high 3; `good first issue` 4 (#8, #9, #10, #12).
+Open issues: 20; `good first issue` 4 (#8, #9, #10, #12).
 
 Point estimates below are internal engineering estimates only — they are
 not approved Drips Wave points and must not be presented as such.
@@ -43,7 +48,7 @@ as a self-contained task.
 
 ## ISSUE 1 — Formalize the protocol source registry
 
-**Live issue:** #11 · **Complexity:** medium · **Area:** area:sources
+**Live issue:** #11 · **Area:** area:sources
 
 **Title:** Turn `docs/PROTOCOL-SOURCES.md` into a versioned, testable source registry
 
@@ -68,7 +73,7 @@ Internal estimate: Small (1-2 days).
 
 ## ISSUE 2 — Stabilize the JSON report schema and add a schema document
 
-**Live issue:** #12 · **Complexity:** medium · **Area:** area:report · **Good first issue**
+**Live issue:** #12 · **Area:** area:report · **Good first issue**
 
 **Title:** Version the JSON report and publish a JSON Schema
 
@@ -118,7 +123,7 @@ Internal estimate: Medium (2-4 days). — closed.
 
 ## ISSUE 4 — Widen the W-address rule and add negative fixtures
 
-**Live issue:** #13 · **Complexity:** medium · **Area:** area:rules
+**Live issue:** #13 · **Area:** area:rules
 
 **Title:** Extend SUR-1001 to strkey-decoding call sites and prove M-address handling is not conflated
 
@@ -142,7 +147,7 @@ Internal estimate: Small (1-3 days).
 
 ## ISSUE 5 — XDR / CAP-88 analysis: feature-flag and arm coverage
 
-**Live issue:** #14 · **Complexity:** medium · **Area:** area:rules
+**Live issue:** #14 · **Area:** area:rules
 
 **Title:** Detect stellar-xdr feature-flag use and verify decoder arm coverage
 
@@ -164,7 +169,7 @@ Internal estimate: Medium-Large (3-6 days).
 
 ## ISSUE 6 — GitHub Action integration
 
-**Live issue:** #15 · **Complexity:** medium · **Area:** area:ci
+**Live issue:** #15 · **Area:** area:ci
 
 **Title:** Publish a reusable GitHub Action for upgrade-readiness checks
 
@@ -186,7 +191,7 @@ Internal estimate: Small (1-2 days).
 
 ## ISSUE 7 — Baseline and suppression support
 
-**Live issue:** #16 · **Complexity:** high · **Area:** area:cli
+**Live issue:** #16 · **Area:** area:cli
 
 **Title:** Add `.upgrade-radar.toml` suppression and baseline mode
 
@@ -208,7 +213,7 @@ Internal estimate: Medium (2-4 days).
 
 ## ISSUE 8 — Documentation and regression corpus
 
-**Live issue:** #17 · **Complexity:** high · **Area:** area:docs
+**Live issue:** #17 · **Area:** area:docs
 
 **Title:** Build a structured regression corpus and a rule-author guide
 
