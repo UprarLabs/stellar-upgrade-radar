@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Maintainer-readiness pack: issue templates (bug report, feature request),
   pull request template, CODEOWNERS, and this changelog.
+- JSON Schema for the versioned report (`docs/report.schema.json`,
+  `schema_version` 1.0) with a test that validates every generated report
+  against it, plus versioning and breaking-change rules in
+  `docs/REPORT-SCHEMA.md` and a schema link in the README (#12).
 
 ## [0.1.0] — 2026-11-26
 

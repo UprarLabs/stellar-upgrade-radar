@@ -20,6 +20,13 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[dev-dependencies]
+# Test-only: validates generated JSON reports against docs/report.schema.json.
+# `jsonschema` is the de-facto standard Rust JSON Schema validator (full
+# draft 2020-12 support, actively maintained); kept out of [dependencies] so
+# the release binary stays dependency-lean.
+jsonschema = "0.63"
+
 [profile.release]
 strip = true
 lto = true

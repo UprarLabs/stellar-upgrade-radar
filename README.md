@@ -117,6 +117,19 @@ Every finding carries `sources` (authoritative URLs), a `severity`, a
 `manual_review` (candidate for human confirmation). `SUR-*` IDs are stable
 across releases; a finding never changes from one rule into another.
 
+The report shape is machine-readable: the committed JSON Schema is
+[`docs/report.schema.json`](docs/report.schema.json), and
+[`docs/REPORT-SCHEMA.md`](docs/REPORT-SCHEMA.md) documents the
+`schema_version` semantics and the breaking-change rules. `schema_version`
+is `MAJOR.MINOR` for the report shape only (independent of the crate
+version in `tool.version`): consumers should gate on it and refuse versions
+they do not understand. A MAJOR bump means a breaking change (renamed or
+removed field, narrowed type or enum, a field becoming required); a MINOR
+bump means an additive change (a new optional field, a new rule ID). The
+schema and the emitter change in the same commit, and the test suite
+validates every generated report against the schema — a report that fails
+the schema is a bug, not a consumer problem.
+
 # Rules
 
 | ID       | CAP     | Severity | Confidence | Status        |

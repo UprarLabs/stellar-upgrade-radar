@@ -549,6 +549,62 @@ fn report_carries_stable_rule_ids_and_evidence() {
 }
 
 #[test]
+fn json_report_validates_against_published_schema() {
+    // #12: a fresh report generated from the fixture corpus must validate
+    // against the committed schema (docs/report.schema.json). Any drift
+    // between src/report.rs and the schema fails CI here, so the schema
+    // and the emitter can only change together.
+    let report = analyze(&fixtures_root(), Severity::Info);
+    let json = serde_json::to_string(&report).expect("serialize");
+    let instance: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../docs/report.schema.json"))
+            .expect("committed schema parses");
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let errors: Vec<String> = validator
+        .iter_errors(&instance)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "report failed schema validation: {errors:?}\nreport: {json}"
+    );
+    // The schema pins the current version; a version bump must update both
+    // the emitter and the schema file.
+    assert_eq!(instance["schema_version"], "1.0");
+    assert_eq!(
+        schema["$id"].as_str().unwrap(),
+        "https://github.com/UprarLabs/stellar-upgrade-radar/blob/main/docs/report.schema.json"
+    );
+}
+
+#[test]
+fn published_schema_rejects_missing_and_unknown_fields() {
+    // Negative half of #12: prove the schema actually constrains the
+    // report, so the positive test above is not vacuous.
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../docs/report.schema.json"))
+            .expect("committed schema parses");
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let report = analyze(&fixtures_root(), Severity::Info);
+    let mut instance = serde_json::to_value(&report).expect("serialize");
+    let mut missing = instance.clone();
+    missing.as_object_mut().unwrap().remove("schema_version");
+    assert!(
+        !validator.is_valid(&missing),
+        "schema must require schema_version"
+    );
+    instance
+        .as_object_mut()
+        .unwrap()
+        .insert("surprise_field".to_string(), serde_json::json!(true));
+    assert!(
+        !validator.is_valid(&instance),
+        "schema must reject unknown top-level fields (additionalProperties)"
+    );
+}
+
+#[test]
 fn json_report_is_valid_and_well_formed() {
     let report = analyze(&fixtures_root(), Severity::Info);
     let json = serde_json::to_string_pretty(&report).expect("serialize");
