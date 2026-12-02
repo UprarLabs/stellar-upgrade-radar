@@ -44,6 +44,20 @@ The original `severity`, `confidence` and `kind` are preserved verbatim in
 - `partialFingerprints["stellarUpgradeRadarStableId"]` is a stable,
   **non-cryptographic** FNV-1a 64 hash of `(rule_id, file, line, snippet)`. It
   is a matching id for baselines/dedup — it is **not** a cryptographic hash.
+- **Uniqueness (issue #10):** the fingerprint is unique per
+  `(rule_id, file, line, snippet)` tuple — two findings that differ in any of
+  those four fields get distinct fingerprints. In particular, two findings on
+  the **same line** with **different snippets** (e.g. a rule later extended to
+  report twice on one line) do **not** collide, so suppressing one does not
+  suppress the other. This is pinned by the
+  `stable_id_differs_for_same_line_different_snippet` unit test in
+  `src/sarif.rs`.
+- **Known limitation:** `column` is **not** part of the hash input, so two
+  findings identical in `(rule_id, file, line, snippet)` but at different
+  columns would share a fingerprint. No rule currently emits two such
+  findings, and adding the column would change every existing fingerprint
+  (invalidating baselines), so this is documented rather than changed. It is
+  pinned by the `stable_id_collides_when_only_column_differs` unit test.
 - SARIF output is deterministic across runs (unlike the JSON report, which
   carries `scanned_at_epoch`).
 
@@ -74,8 +88,9 @@ A full schema-conformance check against the SARIF 2.1.0 meta-schema remains
 ## Tests
 
 - Unit: severity mapping (all five), byte→code-point column conversion (ASCII,
-  tab, multibyte), URI percent-encoding, fingerprint stability, top-level
-  structure.
+  tab, multibyte), URI percent-encoding, fingerprint stability, fingerprint
+  uniqueness for same-line/different-snippet findings (and the documented
+  column limitation), top-level structure.
 - Integration (real CLI): SARIF well-formedness, `manual_review` preservation,
   JSON regression, determinism, fingerprint stability, location/column
   consistency, URI percent-encoding for paths with spaces/reserved characters,

@@ -13,6 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `schema_version` 1.0) with a test that validates every generated report
   against it, plus versioning and breaking-change rules in
   `docs/REPORT-SCHEMA.md` and a schema link in the README (#12).
+- SARIF `partialFingerprints` uniqueness pinned and documented: two findings
+  sharing `(rule_id, file, line)` but with different snippets get distinct
+  fingerprints, with the column limitation documented in `docs/SARIF.md`
+  (#10).
 
 ## [0.1.0] — 2026-11-26
 

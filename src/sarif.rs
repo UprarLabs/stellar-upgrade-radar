@@ -20,7 +20,9 @@
 //! - **`partialFingerprints`** uses a stable, **non-cryptographic** FNV-1a 64
 //!   hash of `(rule_id, file, line, snippet)` under the key
 //!   `stellarUpgradeRadarStableId`. It is a matching id for baselines/dedup, not
-//!   a cryptographic hash.
+//!   a cryptographic hash. Two findings that differ in any of those four fields
+//!   get distinct fingerprints (pinned by test, issue #10); `column` is not
+//!   part of the input — see `docs/SARIF.md` for the documented limitation.
 //! - The existing JSON output (`--format json`) is untouched.
 
 use serde_json::{json, Value};
@@ -247,6 +249,69 @@ mod tests {
             stable_id(&f),
             stable_id(&h),
             "different rule -> different id"
+        );
+    }
+
+    #[test]
+    fn stable_id_differs_for_same_line_different_snippet() {
+        // Issue #10: two findings sharing (rule_id, file, line) but with
+        // different snippets must not share a fingerprint, or a dedup
+        // consumer would collapse them into one finding.
+        let a = Finding::new(
+            "SUR-1003",
+            "t",
+            Severity::High,
+            Confidence::High,
+            Kind::Static,
+            "xdr_old.rs",
+        )
+        .location(3, Some(1), Some("xdr::StellarValue::TxSet"));
+        let b = Finding::new(
+            "SUR-1003",
+            "t",
+            Severity::High,
+            Confidence::High,
+            Kind::Static,
+            "xdr_old.rs",
+        )
+        .location(3, Some(1), Some("xdr::StellarValue::TxSetV1"));
+        assert_ne!(
+            stable_id(&a),
+            stable_id(&b),
+            "same rule/file/line but different snippet -> different fingerprint"
+        );
+    }
+
+    #[test]
+    fn stable_id_collides_when_only_column_differs() {
+        // Issue #10, documented limitation: `column` is NOT part of the hash
+        // input, so two findings identical in (rule_id, file, line, snippet)
+        // but at different columns share a fingerprint. No rule currently
+        // emits two such findings, and adding the column would change every
+        // existing fingerprint (breaking baselines), so the behaviour is
+        // pinned and documented in docs/SARIF.md instead of changed.
+        let a = Finding::new(
+            "SUR-1003",
+            "t",
+            Severity::High,
+            Confidence::High,
+            Kind::Static,
+            "xdr_old.rs",
+        )
+        .location(3, Some(1), Some("xdr::StellarValue::TxSet"));
+        let b = Finding::new(
+            "SUR-1003",
+            "t",
+            Severity::High,
+            Confidence::High,
+            Kind::Static,
+            "xdr_old.rs",
+        )
+        .location(3, Some(20), Some("xdr::StellarValue::TxSet"));
+        assert_eq!(
+            stable_id(&a),
+            stable_id(&b),
+            "only the column differs -> same fingerprint (known limitation)"
         );
     }
 
