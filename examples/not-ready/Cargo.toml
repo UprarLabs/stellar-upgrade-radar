@@ -1,0 +1,9 @@
+[package]
+name = "not-ready"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Pre-Protocol 30: stellar-xdr 28.0.1 predates the first verified Protocol 30
+# release (30.0.0). SUR-1002 flags this.
+stellar-xdr = "28.0.1"

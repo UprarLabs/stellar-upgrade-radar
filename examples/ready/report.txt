@@ -1,0 +1,5 @@
+stellar-upgrade-radar 0.1.0 — target: examples/ready
+protocol: 30 (Bell)   files scanned: 4   findings: 0
+no findings at severity >= Low
+Protocol 30 (Bell) activated on mainnet on 2026-11-23; this scan is static and cannot detect runtime-only incompatibilities.
+No finding replaces an integration test against a Protocol 30 node or SDK.

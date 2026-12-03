@@ -1,0 +1,218 @@
+{
+  "schema_version": "1.0",
+  "tool": {
+    "name": "stellar-upgrade-radar",
+    "version": "0.1.0"
+  },
+  "target": {
+    "path": "examples/not-ready",
+    "protocol_version": 30,
+    "protocol_name": "Bell",
+    "scanned_at_epoch": 1796272159
+  },
+  "summary": {
+    "files_scanned": 5,
+    "files_with_findings": 4,
+    "findings": 7,
+    "by_severity": {
+      "high": 4,
+      "low": 2,
+      "medium": 1
+    },
+    "by_rule": {
+      "SUR-1001": 1,
+      "SUR-1002": 1,
+      "SUR-1003": 2,
+      "SUR-1004": 1,
+      "SUR-1005": 1,
+      "SUR-1006": 1
+    }
+  },
+  "findings": [
+    {
+      "rule_id": "SUR-1002",
+      "title": "Stellar SDK/XDR dependency predates Protocol 30",
+      "severity": "high",
+      "confidence": "high",
+      "kind": "static",
+      "file": "Cargo.toml",
+      "line": 9,
+      "snippet": "stellar-xdr = \"28.0.1\"",
+      "explanation": "stellar-xdr is pinned to major 28, older than Protocol 30. It lacks the CAP-84 SC_ADDRESS_TYPE_MUXED_CONTRACT variant and the CAP-88 STELLAR_VALUE_*_MS arms, so ledger decoding fails on unknown union arms.",
+      "sources": [
+        "https://crates.io/crates/stellar-xdr/30.0.0",
+        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md"
+      ],
+      "recommendation": "Upgrade to stellar-xdr 30.0.0+ before decoding Protocol 30 ledgers.",
+      "limitations": "Only applies if this crate decodes ledger data; confirm usage."
+    },
+    {
+      "rule_id": "SUR-1005",
+      "title": "Contract entry point takes a plain Address and rejects muxed contract (W) addresses",
+      "severity": "low",
+      "confidence": "low",
+      "kind": "manualreview",
+      "file": "src/contract.rs",
+      "line": 13,
+      "snippet": "pub fn transfer(env: Env, to: Address, amount: i128) -> Result<(), Error> {",
+      "explanation": "`to` is typed `Address`. Per CAP-84 a plain `Address` parameter rejects a muxed contract (W) address, while `MuxedAddress` accepts both muxed and non-muxed. Confirm whether this entry point should accept W addresses.",
+      "sources": [
+        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0084.md",
+        "https://stellar.org/blog/developers/bell-protocol-30-upgrade-guide"
+      ],
+      "recommendation": "If the entry point should accept muxed contract addresses, change the parameter type to `MuxedAddress`; otherwise document the restriction.",
+      "limitations": "Manual review: accepting a muxed contract address is a design decision, not a defect."
+    },
+    {
+      "rule_id": "SUR-1006",
+      "title": "Muxed contract (W) address used as a Soroban storage key",
+      "severity": "medium",
+      "confidence": "high",
+      "kind": "static",
+      "file": "src/contract.rs",
+      "line": 20,
+      "snippet": "env.storage().persistent().set(&who, &1u32);",
+      "explanation": "`who` is a `MuxedAddress` used as the key of `persistent().set`. CAP-84 prohibits a muxed contract address in a contract data key: the Soroban host produces an error if SC_ADDRESS_TYPE_MUXED_CONTRACT appears in a key SCVal, including nested containers and instance storage.",
+      "sources": [
+        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0084.md"
+      ],
+      "recommendation": "Store the underlying non-muxed contract address instead (decompose the muxed address into its base address and id, and use the base address as the key).",
+      "limitations": "Static evidence: the parameter type is explicitly `MuxedAddress`."
+    },
+    {
+      "rule_id": "SUR-1003",
+      "title": "StellarValue / ledger-header decoding omits CAP-88 millisecond arms",
+      "severity": "high",
+      "confidence": "medium",
+      "kind": "static",
+      "file": "src/ledger.rs",
+      "line": 13,
+      "snippet": "StellarValueType::StellarValueSigned => emit(),",
+      "explanation": "This match block enumerates StellarValue type arms without the CAP-88 millisecond variants (STELLAR_VALUE_SIGNED_MS / EMPTY_TX_SET_MS). XDR decoding fails on unknown union arms, so Protocol 30 ledgers may fail to decode here.",
+      "sources": [
+        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md",
+        "https://stellar.org/blog/developers/bell-protocol-30-upgrade-guide"
+      ],
+      "recommendation": "Update to the Protocol 30 XDR and handle the _MS arms as equivalents of the whole-second arms.",
+      "limitations": "Detects named-arm enumeration within a brace-delimited block; see rule limitations."
+    },
+    {
+      "rule_id": "SUR-1003",
+      "title": "StellarValue / ledger-header decoding omits CAP-88 millisecond arms",
+      "severity": "high",
+      "confidence": "medium",
+      "kind": "static",
+      "file": "src/ledger.rs",
+      "line": 14,
+      "snippet": "StellarValueType::StellarValueEmptyTxSet => emit(),",
+      "explanation": "This match block enumerates StellarValue type arms without the CAP-88 millisecond variants (STELLAR_VALUE_SIGNED_MS / EMPTY_TX_SET_MS). XDR decoding fails on unknown union arms, so Protocol 30 ledgers may fail to decode here.",
+      "sources": [
+        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md",
+        "https://stellar.org/blog/developers/bell-protocol-30-upgrade-guide"
+      ],
+      "recommendation": "Update to the Protocol 30 XDR and handle the _MS arms as equivalents of the whole-second arms.",
+      "limitations": "Detects named-arm enumeration within a brace-delimited block; see rule limitations."
+    },
+    {
+      "rule_id": "SUR-1004",
+      "title": "Whole-second ledger timing assumption may be weakened by CAP-88",
+      "severity": "low",
+      "confidence": "low",
+      "kind": "manualreview",
+      "file": "src/ledger.rs",
+      "line": 20,
+      "snippet": "cur_close_time - prev_close_time >= 1 // must be >= 1 second",
+      "explanation": "This line ties ledger progress to a whole-second timing assumption. Under CAP-88 consecutive ledgers can close within the same whole second, so 'one ledger later' no longer implies 'at least one second later'.",
+      "sources": [
+        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md",
+        "https://stellar.org/blog/developers/bell-protocol-30-upgrade-guide"
+      ],
+      "recommendation": "Confirm the logic does not rely on a one-second-per-ledger increment. Where millisecond precision matters, read closeTimeMs; protocol time features keep whole-second semantics.",
+      "limitations": "Manual review required; this rule flags candidates, not confirmed defects."
+    },
+    {
+      "rule_id": "SUR-1001",
+      "title": "Strkey allowlist omits W-address (CAP-84/SEP-23) variant",
+      "severity": "high",
+      "confidence": "high",
+      "kind": "static",
+      "file": "src/lib.rs",
+      "line": 8,
+      "column": 2,
+      "snippet": "['G', 'M', 'C', 'B', 'X', 'T'].contains(&c)",
+      "explanation": "This allowlist enumerates known strkey prefixes but omits the W (muxed contract address) variant. After Protocol 30, addresses beginning with W are valid destinations for Stellar Asset Contract transfers and will be rejected here.",
+      "sources": [
+        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0084.md",
+        "https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0023.md"
+      ],
+      "recommendation": "Add the W variant to the allowlist, or replace hand-rolled validation with a maintained strkey library that understands CAP-84.",
+      "limitations": "Only literal allowlists in address-related files; confirm custom decoders manually."
+    }
+  ],
+  "rules": [
+    {
+      "id": "SUR-1001",
+      "title": "Strkey allowlist omits W-address (CAP-84/SEP-23) variant",
+      "description": "Flags literal strkey prefix/version-byte allowlists (in strkey/address code) that enumerate known non-W variants but exclude the W (muxed contract) variant.",
+      "severity": "high",
+      "status": "implemented",
+      "protocol": "30",
+      "cap": "CAP-84",
+      "limitations": "Context is derived from code only (string/comment contents ignored) and requires strkey/muxed/Soroban-address evidence, an allowlist-named binding, or a strkey-char array used in a validation predicate (`.contains`/`.iter`/`.any`/`.position`); a bare `address`/`prefix` substring in an unrelated identifier is not context. Char/string allowlists must be an array literal or an allowlist-named binding — an arbitrary short string is not an allowlist. Version-byte arrays require a strkey/muxed term in the same declaration. Validation delegated to a strkey library is not flagged (correctly, but also not verified). Dynamically built allowlists and a strkey-char array with no validation use or allowlist name are out of scope."
+    },
+    {
+      "id": "SUR-1002",
+      "title": "Stellar SDK/XDR dependency predates Protocol 30",
+      "description": "Flags Stellar SDK/XDR dependencies whose resolved (lockfile) or declared version lacks Protocol 30 (CAP-84/CAP-88) definitions. Covers Rust (stellar-xdr/soroban-sdk) plus JS/TS, Python, Go and Elixir SDKs; only stellar-xdr is pinned as a definite break, other cases are Medium/manual-review.",
+      "severity": "high",
+      "status": "implemented",
+      "protocol": "30",
+      "cap": "CAP-84, CAP-88",
+      "limitations": "Rust crate truth is verified against crates.io and the nearest Cargo.lock. Workspaces share one lockfile (field syntax `dep.workspace = true` is recognized). When a lockfile lists multiple versions of a crate, the first is used (order-dependent); confirm the actually-resolved version by manual review. Non-Rust ecosystems (JS/TS, Python, Go, Elixir) are checked from the manifest plus a lockfile (package-lock/yarn/pnpm, poetry/uv/Pipfile, mix.lock); a manifest range is never treated as the resolved version. JS and Go use verified Protocol 30 release thresholds (v16.4.0/v17.3.0 and v0.8.0); Python and Elixir have no verified Protocol 30 release, so they are manual-review. Go honours `replace` directives and treats pseudo-versions and `github.com/stellar/go` as manual-review; Python matches dependency names in context (project names are not flagged); JS resolves monorepo root lockfiles (bounded search) and reports manual-review on ambiguous lockfiles; Elixir git/path deps are unknown. Prerelease versions (e.g. `17.3.0-rc.1`, `v0.8.0-rc.1`) are never auto-Ready — they are reported as manual-review/unknown because prerelease readiness is not provable from the version. Findings report the SDK version, not application runtime or on-chain compatibility."
+    },
+    {
+      "id": "SUR-1003",
+      "title": "StellarValue / ledger-header decoding omits CAP-88 millisecond arms",
+      "description": "Flags match/switch blocks that enumerate StellarValueType arms without the new STELLAR_VALUE_*_MS arms added by CAP-88.",
+      "severity": "high",
+      "status": "implemented",
+      "protocol": "30",
+      "cap": "CAP-88",
+      "limitations": "Detects named-arm and numeric-discriminant enumeration only, within match/switch blocks whose opening brace is on the keyword line. Arm identity is read from the arm pattern (left of `=>`, or a `case` label), so a stellar-value name inside a string literal or a trailing comment cannot change the verdict, and a non-StellarValue match is not flagged. Arms must place the arm name and `=>` on the same line (multiline arms are missed), and a numeric `case` arm sharing the `match`/`switch` keyword line is missed (named arms with `=>` on that line are detected). Brace counting does not strip string/char literals, so braces inside literals can mis-track nesting. Generated bindings, macro-driven or opaque library decoders, and arms whose `_MS` handling lives in a called helper are out of scope; confirm those by manual review."
+    },
+    {
+      "id": "SUR-1004",
+      "title": "Whole-second ledger timing assumption may be weakened by CAP-88",
+      "description": "Flags close-time / ledger-timestamp code or comments that assume consecutive ledgers differ by at least one second.",
+      "severity": "low",
+      "status": "implemented",
+      "protocol": "30",
+      "cap": "CAP-88",
+      "limitations": "Heuristic. Flags candidate lines for human review only; a match is not evidence of a defect, and the absence of a match is not evidence of correctness."
+    },
+    {
+      "id": "SUR-1005",
+      "title": "Contract entry point takes a plain Address and rejects muxed contract (W) addresses",
+      "description": "Flags public functions inside a #[contractimpl] block whose parameter is typed `Address`. Per CAP-84, a plain `Address` parameter rejects a muxed contract (W) address; `MuxedAddress` accepts both.",
+      "severity": "low",
+      "status": "implemented",
+      "protocol": "30",
+      "cap": "CAP-84",
+      "limitations": "Manual review only: whether a contract *should* accept a muxed contract address is a design decision this rule cannot make. Detects parameter type `Address` on functions inside a `#[contractimpl]` block whose closing brace is at the same or lower indent; macro-expanded signatures, type aliases, and generic address wrappers are out of scope. A finding does not mean the contract is broken — it means the entry point cannot receive a W address."
+    },
+    {
+      "id": "SUR-1006",
+      "title": "Muxed contract (W) address used as a Soroban storage key",
+      "description": "Flags a Soroban storage call whose key is a `MuxedAddress` parameter. CAP-84 makes the host error when SC_ADDRESS_TYPE_MUXED_CONTRACT appears in a contract data key.",
+      "severity": "medium",
+      "status": "implemented",
+      "protocol": "30",
+      "cap": "CAP-84",
+      "limitations": "Same-line detection only: the key argument must be named directly in the storage call. A `MuxedAddress` reached through a helper, a cross-function/data-flow path, a nested tuple, a `Vec<MuxedAddress>`, or a dynamically chosen storage type is not detected. A plain `Address` key is reported only as manual review because static analysis cannot prove the runtime value carries a muxed id. Conversions to a non-muxed address before the call are not flagged."
+    }
+  ],
+  "notices": [
+    "Protocol 30 (Bell) activated on mainnet on 2026-11-23; this scan is static and cannot detect runtime-only incompatibilities.",
+    "No finding replaces an integration test against a Protocol 30 node or SDK."
+  ]
+}

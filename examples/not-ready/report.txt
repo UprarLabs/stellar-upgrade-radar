@@ -1,0 +1,31 @@
+stellar-upgrade-radar 0.1.0 — target: examples/not-ready
+protocol: 30 (Bell)   files scanned: 6   findings: 9
+SUR-1002  high  high  Cargo.toml:9
+    Stellar SDK/XDR dependency predates Protocol 30
+      | stellar-xdr = "28.0.1"
+SUR-1001  high  high  report.json:31
+    Strkey allowlist omits W-address (CAP-84/SEP-23) variant
+      | "findings": [
+SUR-1004  low  low  report.json:124
+    Whole-second ledger timing assumption may be weakened by CAP-88
+      | "snippet": "cur_close_time - prev_close_time >= 1 // must be >= 1 second",
+SUR-1005  low  low  src/contract.rs:13
+    Contract entry point takes a plain Address and rejects muxed contract (W) addresses
+      | pub fn transfer(env: Env, to: Address, amount: i128) -> Result<(), Error> {
+SUR-1006  medium  high  src/contract.rs:20
+    Muxed contract (W) address used as a Soroban storage key
+      | env.storage().persistent().set(&who, &1u32);
+SUR-1003  high  medium  src/ledger.rs:13
+    StellarValue / ledger-header decoding omits CAP-88 millisecond arms
+      | StellarValueType::StellarValueSigned => emit(),
+SUR-1003  high  medium  src/ledger.rs:14
+    StellarValue / ledger-header decoding omits CAP-88 millisecond arms
+      | StellarValueType::StellarValueEmptyTxSet => emit(),
+SUR-1004  low  low  src/ledger.rs:20
+    Whole-second ledger timing assumption may be weakened by CAP-88
+      | cur_close_time - prev_close_time >= 1 // must be >= 1 second
+SUR-1001  high  high  src/lib.rs:8
+    Strkey allowlist omits W-address (CAP-84/SEP-23) variant
+      | ['G', 'M', 'C', 'B', 'X', 'T'].contains(&c)
+Protocol 30 (Bell) activated on mainnet on 2026-11-23; this scan is static and cannot detect runtime-only incompatibilities.
+No finding replaces an integration test against a Protocol 30 node or SDK.

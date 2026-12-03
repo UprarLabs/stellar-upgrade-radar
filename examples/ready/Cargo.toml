@@ -1,0 +1,9 @@
+[package]
+name = "ready"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# At the first verified Protocol 30 release (30.0.0): carries CAP-84 + CAP-88
+# XDR, so SUR-1002 stays silent.
+stellar-xdr = "30.0.0"
