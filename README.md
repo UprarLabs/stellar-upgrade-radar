@@ -67,6 +67,33 @@ file's findings alone.
 
 This makes the tool usable as a CI gate: a non-zero exit fails the build.
 
+# GitHub Action
+
+A reusable Action (`.github/actions/upgrade-radar/`) runs the check as a CI
+gate in any repository — the step fails when findings meet the configured
+severity threshold:
+
+```yaml
+jobs:
+  upgrade-radar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Protocol 30 upgrade readiness
+        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@main
+        with:
+          path: .
+          min-severity: medium
+```
+
+Inputs: `path` (default `.`) and `min-severity` (`info`, `low`, `medium`,
+`high`, `critical`; default `low`). The Action builds the tool from source
+with a pinned Rust toolchain and a cached cargo build — the v0.1.0 release
+ships no prebuilt binaries yet, so there is nothing to download; see
+`.github/actions/upgrade-radar/README.md` for the full tradeoff, the
+exit-code semantics, and the example workflow. Pin to a release tag
+(`@v0.2.0`) once that release ships.
+
 # Output
 
 The default `--format text` output prints a header and summary line, one

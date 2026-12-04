@@ -1,0 +1,46 @@
+# Self-check: dogfood the reusable upgrade-radar Action (issue #15)
+# against this repo's own fixtures.
+name: Upgrade Radar (self-check)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  gate-passes-on-clean-project:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan the ready example (must pass)
+        uses: ./.github/actions/upgrade-radar
+        with:
+          path: examples/ready
+
+  gate-fails-on-findings:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan the not-ready example (must fail)
+        id: scan
+        continue-on-error: true
+        uses: ./.github/actions/upgrade-radar
+        with:
+          path: examples/not-ready
+      - name: Assert the gate failed
+        if: steps.scan.outcome != 'failure'
+        shell: bash
+        run: exit 1
+
+  min-severity-filters-findings:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # tests/fixtures/storage_muxed_key triggers only SUR-1006 (medium),
+      # so min-severity high must pass.
+      - name: Scan a medium-only fixture at min-severity high (must pass)
+        uses: ./.github/actions/upgrade-radar
+        with:
+          path: tests/fixtures/storage_muxed_key
+          min-severity: high

@@ -17,6 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   sharing `(rule_id, file, line)` but with different snippets get distinct
   fingerprints, with the column limitation documented in `docs/SARIF.md`
   (#10).
+- Reusable GitHub Action (`.github/actions/upgrade-radar/action.yml`) with
+  `min-severity` + `path` inputs, a pinned Rust toolchain (1.100.0), a cached
+  source build (no prebuilt binaries ship with v0.1.0 yet), and a dogfooding
+  self-check workflow (clean fixture passes, findings fixture fails,
+  `min-severity: high` passes on a medium-only fixture); example workflow and
+  full documentation in the Action's README and the main README (#15).
 
 ## [0.1.0] — 2026-11-26
 

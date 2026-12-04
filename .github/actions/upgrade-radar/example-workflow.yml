@@ -1,0 +1,20 @@
+# Example consumer workflow: copy into your repository as
+# .github/workflows/upgrade-radar.yml
+# (or adapt the job into an existing workflow).
+name: Upgrade readiness
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  upgrade-radar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Protocol 30 upgrade readiness
+        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@main
+        with:
+          path: .
+          min-severity: medium
