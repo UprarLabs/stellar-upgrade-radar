@@ -67,7 +67,11 @@ fn sibling(ctx: &FileCtx, name: &str) -> Option<String> {
 
 /// Find a lockfile by walking up from the manifest directory, bounded to a
 /// project root (a `.git` directory) and a small depth so a monorepo package can
-/// resolve the root lockfile without sweeping the filesystem.
+/// resolve the root lockfile without sweeping the filesystem. The walk checks
+/// the manifest directory and at most 6 directories above it, and stops at the
+/// first directory containing a `.git` entry; a lockfile beyond that bound is
+/// not found. The bound is deliberate and is documented in the JS findings'
+/// limitations text (see `js::LOCKFILE_SEARCH_BOUND`).
 fn nearest_file(ctx: &FileCtx, name: &str) -> Option<String> {
     let base = ctx.abs_path.as_ref()?.parent()?;
     let mut dir = Some(base);
@@ -438,6 +442,10 @@ mod js {
     const CURRENT: &str = "@stellar/stellar-sdk";
     const LEGACY: &str = "stellar-sdk";
 
+    /// Lockfile search bound, surfaced in JS findings so a report reader can
+    /// tell why a deeply nested monorepo package was not resolved.
+    const LOCKFILE_SEARCH_BOUND: &str = "Lockfile search walks up at most 6 directories from the manifest and stops at a directory containing `.git`; a lockfile beyond that bound is not found.";
+
     pub(crate) fn scan(ctx: &FileCtx) -> Vec<Finding> {
         let mut out = Vec::new();
         for key in [CURRENT, LEGACY] {
@@ -461,6 +469,9 @@ mod js {
                 ver = declared.clone();
                 provenance = "lockfile lists multiple resolutions (ambiguous)";
             }
+            let limitations = format!(
+                "SDK-version observation only; application-level compatibility is not asserted. {LOCKFILE_SEARCH_BOUND}"
+            );
             match verdict {
                 Readiness::Ready => {}
                 Readiness::Predates { first } => out.push(finding(
@@ -473,9 +484,17 @@ mod js {
                     Confidence::High,
                     Kind::Static,
                     &[JS_RELEASE, JS_LTS_RELEASE, UPGRADE_GUIDE],
-                    "SDK-version observation only; application-level compatibility is not asserted.",
+                    &limitations,
                 )),
-                Readiness::Unknown => out.push(unknown_finding(ctx, line_no, &raw, key, &ver, provenance)),
+                Readiness::Unknown => out.push(unknown_finding(
+                    ctx,
+                    line_no,
+                    &raw,
+                    key,
+                    &ver,
+                    provenance,
+                    Some(LOCKFILE_SEARCH_BOUND),
+                )),
             }
         }
         out
@@ -561,7 +580,9 @@ mod python {
         let resolved = lockfile_version(ctx);
         let (ver, provenance) = effective(&declared, &resolved);
         // No released Python SDK carries Protocol 30 (support is "Pending").
-        vec![unknown_finding(ctx, line_no, &raw, KEY, &ver, provenance)]
+        vec![unknown_finding(
+            ctx, line_no, &raw, KEY, &ver, provenance, None,
+        )]
     }
 
     /// Find the `stellar-sdk` dependency in a *dependency context* — never an
@@ -650,6 +671,7 @@ mod go {
                 MODULE_ALT,
                 "",
                 "detected in go.mod (no verified Protocol 30 release threshold)",
+                None,
             ));
         }
         out
@@ -717,7 +739,7 @@ mod go {
                 &[GO_RELEASE, UPGRADE_GUIDE],
                 "SDK-version observation only; application-level compatibility is not asserted.",
             )],
-            Readiness::Unknown => vec![unknown_finding(ctx, line_no, raw, module, &ver, provenance)],
+            Readiness::Unknown => vec![unknown_finding(ctx, line_no, raw, module, &ver, provenance, None)],
         }
     }
 
@@ -811,7 +833,9 @@ mod elixir {
         let resolved = mix_lock_version(ctx);
         let (ver, provenance) = effective(&declared, &resolved);
         // No verified Protocol 30 release for the Elixir SDK.
-        vec![unknown_finding(ctx, line_no, &raw, APP, &ver, provenance)]
+        vec![unknown_finding(
+            ctx, line_no, &raw, APP, &ver, provenance, None,
+        )]
     }
 
     fn find_mix_dep(content: &str) -> Option<(usize, String)> {
@@ -888,11 +912,18 @@ fn unknown_finding(
     key: &str,
     ver: &str,
     provenance: &str,
+    extra_limitations: Option<&str>,
 ) -> Finding {
     let shown = if ver.is_empty() {
         "version not determinable".to_string()
     } else {
         format!("version {ver}")
+    };
+    let base_limitations =
+        "Manual review: no verified Protocol 30 minimum version is available for this ecosystem.";
+    let limitations = match extra_limitations {
+        Some(extra) => format!("{base_limitations} {extra}"),
+        None => base_limitations.to_string(),
     };
     finding(
         ctx,
@@ -906,7 +937,7 @@ fn unknown_finding(
         Confidence::Low,
         Kind::ManualReview,
         &[UPGRADE_GUIDE, JS_RELEASE, GO_RELEASE, PY_CHANGELOG, ELIXIR_RELEASES],
-        "Manual review: no verified Protocol 30 minimum version is available for this ecosystem.",
+        &limitations,
     )
 }
 

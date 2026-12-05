@@ -1,0 +1,6 @@
+{
+  "name": "deep-pkg-6",
+  "dependencies": {
+    "@stellar/stellar-sdk": "^16.0.0"
+  }
+}

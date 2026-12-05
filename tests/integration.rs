@@ -3,6 +3,7 @@
 //! against actual output, not assumptions.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -291,6 +292,72 @@ fn sur_1002_fix_regressions() {
         !ex.explanation.contains("kommitters/stellar_sdk"),
         "must not show a URL as the version"
     );
+}
+
+#[test]
+fn sur_1002_js_lockfile_search_bound() {
+    // Issue #7: the JS lockfile search walks up at most 6 directories and
+    // stops at a `.git` directory; both bounds are pinned here.
+    let f = findings_for("SUR-1002");
+    let find = |needle: &str| f.iter().find(|x| x.file.contains(needle));
+    let limitations = |x: &Finding| {
+        x.limitations
+            .clone()
+            .expect("JS SUR-1002 finding must carry limitations")
+    };
+
+    // 6 levels below the root lockfile: within the bound, resolves 16.3.1.
+    let within = find("js_mono_deep/a/b/c/d/e/f/package.json").expect("6-level package");
+    assert_eq!(within.severity, Severity::Medium);
+    assert_eq!(within.kind, Kind::Static);
+    assert!(within.explanation.contains("16.3.1"));
+    let within_lim = limitations(within);
+    assert!(within_lim.contains("6 directories"), "{within_lim}");
+    assert!(within_lim.contains(".git"), "{within_lim}");
+
+    // 7 levels below the root lockfile: beyond the bound, manual review.
+    let beyond = find("js_mono_deep/a/b/c/d/e/f/g/package.json").expect("7-level package");
+    assert_eq!(beyond.severity, Severity::Low);
+    assert_eq!(beyond.kind, Kind::ManualReview);
+    let beyond_lim = limitations(beyond);
+    assert!(beyond_lim.contains("6 directories"), "{beyond_lim}");
+    assert!(beyond_lim.contains(".git"), "{beyond_lim}");
+
+    // A `.git` directory between the manifest and the lockfile stops the
+    // walk. Git cannot track a `.git` entry inside the repo, so this case is
+    // built in a temp dir instead of a committed fixture.
+    let dir = std::env::temp_dir().join(format!("sur_js_git_bound_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("a/b")).unwrap();
+    fs::create_dir_all(dir.join("a/.git")).unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        "{\n  \"packages\": {\n    \"node_modules/@stellar/stellar-sdk\": { \"version\": \"16.3.1\" }\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("a/b/package.json"),
+        "{\n  \"name\": \"git-stop-pkg\",\n  \"dependencies\": {\n    \"@stellar/stellar-sdk\": \"^16.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    let scoped = analyze(&dir, Severity::Info);
+    let stopped = scoped
+        .findings
+        .iter()
+        .find(|x| x.file.contains("a/b/package.json"))
+        .expect("git-stop package must produce a finding");
+    assert_eq!(
+        stopped.kind,
+        Kind::ManualReview,
+        "a `.git` stop must not resolve the lockfile"
+    );
+    assert_eq!(stopped.severity, Severity::Low);
+    let stopped_lim = limitations(stopped);
+    assert!(
+        stopped_lim.contains(".git"),
+        "limitations must name the `.git` stop: {stopped_lim}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

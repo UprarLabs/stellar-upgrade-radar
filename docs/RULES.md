@@ -111,6 +111,11 @@ without a proven mechanism, the finding must be `manual_review`, Low severity.
   nested dependency object's `version`, searches for a lockfile up to the
   project root (monorepo support, bounded by `.git`/depth) and reports
   `manual_review` when a lockfile lists multiple resolutions for the SDK.
+  The bound is exact: the search walks up at most 6 directories from the
+  manifest and stops at the first directory containing a `.git` entry; a
+  lockfile beyond that bound is not found, so a range dependency there is
+  reported as `manual_review`, and the bound is stated in the finding's
+  `limitations` text.
   Elixir git/path dependencies are reported as unknown (a URL or path is never
   shown as the version).
 - Prerelease versions (`17.3.0-rc.1`, `v0.8.0-rc.1`) are **never auto-Ready**:

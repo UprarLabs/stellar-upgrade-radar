@@ -23,6 +23,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   self-check workflow (clean fixture passes, findings fixture fails,
   `min-severity: high` passes on a medium-only fixture); example workflow and
   full documentation in the Action's README and the main README (#15).
+- SUR-1002 JavaScript lockfile search bound documented and pinned: the
+  search walks up at most 6 directories from the manifest and stops at a
+  directory containing `.git`; the bound is stated in the JS findings'
+  `limitations` text and in `docs/RULES.md`, with boundary tests (lockfile
+  found 6 levels up, not found 7 levels up, `.git` stopping the walk) (#7).
 
 ## [0.1.0] — 2026-11-26
 
