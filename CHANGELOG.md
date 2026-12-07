@@ -28,6 +28,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   directory containing `.git`; the bound is stated in the JS findings'
   `limitations` text and in `docs/RULES.md`, with boundary tests (lockfile
   found 6 levels up, not found 7 levels up, `.git` stopping the walk) (#7).
+- Suppression and baseline mode (`.upgrade-radar.toml` + `--baseline-write`):
+  suppress findings by rule id and/or file path (glob `*`/`**`, directory
+  prefix), or record current findings in `.upgrade-radar.baseline.json` so
+  later runs fail only on new ones; hidden findings stay auditable in the
+  report's `suppressed` array with their reason, and the scanner never
+  scans its own config/baseline files. Report schema bumped 1.0 → 1.1
+  (additive: optional `suppressed` array). New dependency `toml` 1.x for
+  config parsing; full docs in `docs/SUPPRESSION-BASELINE.md` (#16).
 
 ## [0.1.0] — 2026-11-26
 

@@ -6,9 +6,12 @@
 //! - 2: bad input, IO error, or internal failure
 
 use clap::{Parser, Subcommand, ValueEnum};
+use std::path::Path;
 use std::process::ExitCode;
 
-use stellar_upgrade_radar::{analyze, parse_severity};
+use stellar_upgrade_radar::baseline::Baseline;
+use stellar_upgrade_radar::config::Config;
+use stellar_upgrade_radar::{analyze_with, known_rule_ids, parse_severity, ScanOptions};
 
 #[derive(Parser)]
 #[command(
@@ -38,6 +41,11 @@ enum Commands {
         /// Minimum severity to report. Lower-severity findings are dropped.
         #[arg(long, default_value = "low")]
         min_severity: String,
+        /// Record the currently visible findings as the baseline
+        /// (`.upgrade-radar.baseline.json` next to the scan root); later
+        /// runs only fail on findings not in the baseline.
+        #[arg(long)]
+        baseline_write: bool,
     },
 }
 
@@ -55,8 +63,9 @@ fn main() -> ExitCode {
             path,
             format,
             min_severity,
+            baseline_write,
         } => match parse_severity(&min_severity) {
-            Ok(sev) => run_check(&path, format, sev),
+            Ok(sev) => run_check(&path, format, sev, baseline_write),
             Err(e) => {
                 eprintln!("error: {e}");
                 ExitCode::from(2)
@@ -69,13 +78,62 @@ fn run_check(
     path: &str,
     format: Format,
     min_severity: stellar_upgrade_radar::report::Severity,
+    baseline_write: bool,
 ) -> ExitCode {
-    let root = std::path::Path::new(path);
+    let root = Path::new(path);
     if !root.exists() {
         eprintln!("error: path does not exist: {path}");
         return ExitCode::from(2);
     }
-    let report = analyze(root, min_severity);
+    // `.upgrade-radar.toml` at the scan root (or the file's parent dir) is
+    // discovered automatically; a malformed config is a hard error, never
+    // silently ignored — a typo must not widen a suppression.
+    let config = match Config::load_from_root(root) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(config) = &config {
+        if let Err(e) = config.validate(&known_rule_ids()) {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    let baseline_dir = if root.is_file() {
+        root.parent().unwrap_or(Path::new("."))
+    } else {
+        root
+    };
+    let baseline_path = baseline_dir.join(stellar_upgrade_radar::baseline::BASELINE_FILENAME);
+    let baseline = match Baseline::load(&baseline_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let opts = ScanOptions {
+        config: config.as_ref(),
+        baseline: baseline.as_ref(),
+    };
+    let report = analyze_with(root, min_severity, &opts);
+
+    if baseline_write {
+        // Re-record the currently visible findings (post-suppression, so
+        // config-suppressed findings never leak into the baseline).
+        let new_baseline = Baseline::from_findings(&report.findings);
+        if let Err(e) = new_baseline.write(&baseline_path) {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+        eprintln!(
+            "baseline: recorded {} finding(s) in {}",
+            new_baseline.len(),
+            baseline_path.display()
+        );
+    }
 
     match format {
         Format::Json => match serde_json::to_string_pretty(&report) {
@@ -125,6 +183,21 @@ fn run_check(
             }
             for n in &report.notices {
                 println!("{n}");
+            }
+            if !report.suppressed.is_empty() {
+                println!(
+                    "suppressed: {} finding(s) hidden by config/baseline (see --format json for details)",
+                    report.suppressed.len()
+                );
+                for s in &report.suppressed {
+                    println!(
+                        "suppressed  {}  {}:{}  ({})",
+                        s.rule_id,
+                        s.file,
+                        s.line.map(|l| l.to_string()).unwrap_or_else(|| "-".into()),
+                        s.reason
+                    );
+                }
             }
         }
     }

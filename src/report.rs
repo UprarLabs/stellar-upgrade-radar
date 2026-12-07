@@ -148,6 +148,30 @@ impl Finding {
     }
 }
 
+/// A finding hidden by config suppression or the baseline. Suppression is
+/// never silent: the finding stays in the report with the reason it was
+/// hidden (`config: rule SUR-1001`, `config: path src/legacy/**`, or
+/// `baseline`), so a CI gate can audit what was acknowledged.
+#[derive(Serialize, Debug)]
+pub struct SuppressedFinding {
+    pub rule_id: String,
+    pub file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub reason: String,
+}
+
+impl SuppressedFinding {
+    pub fn new(finding: &Finding, reason: String) -> Self {
+        Self {
+            rule_id: finding.rule_id.clone(),
+            file: finding.file.clone(),
+            line: finding.line,
+            reason,
+        }
+    }
+}
+
 /// Metadata describing a rule that is always included in the report header,
 /// independent of whether any file triggered it.
 #[derive(Serialize)]
@@ -221,6 +245,10 @@ pub struct Report {
     pub target: TargetMeta,
     pub summary: Summary,
     pub findings: Vec<Finding>,
+    /// Findings hidden by `.upgrade-radar.toml` suppression or the baseline.
+    /// Omitted when empty; `summary` counts only visible findings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<SuppressedFinding>,
     pub rules: Vec<RuleDef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
@@ -243,7 +271,7 @@ pub struct TargetMeta {
 impl Report {
     pub fn new(path: String, rules: Vec<RuleDef>) -> Self {
         Self {
-            schema_version: "1.0".to_string(),
+            schema_version: "1.1".to_string(),
             tool: ToolMeta {
                 name: "stellar-upgrade-radar",
                 version: env!("CARGO_PKG_VERSION"),
@@ -265,6 +293,7 @@ impl Report {
                 by_rule: BTreeMap::new(),
             },
             findings: Vec::new(),
+            suppressed: Vec::new(),
             rules,
             notices: Vec::new(),
         }
@@ -300,9 +329,9 @@ mod tests {
     }
 
     #[test]
-    fn report_schema_is_1_0() {
+    fn report_schema_is_1_1() {
         let r = Report::new(".".to_string(), Vec::new());
-        assert_eq!(r.schema_version, "1.0");
+        assert_eq!(r.schema_version, "1.1");
         assert_eq!(r.target.protocol_version, 30);
         assert_eq!(r.target.protocol_name, "Bell");
     }

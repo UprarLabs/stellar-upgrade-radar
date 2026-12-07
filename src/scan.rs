@@ -67,6 +67,13 @@ pub fn collect_files(root: &Path) -> Vec<PathBuf> {
                 }
                 stack.push(path);
             } else if ft.is_file() {
+                // The tool's own files must never be scanned: the baseline
+                // file embeds finding snippets, which the rules would flag
+                // again as new findings on the next run (#16).
+                let name = entry.file_name().to_string_lossy().to_string();
+                if is_skipped_file(&name) {
+                    continue;
+                }
                 out.push(path);
             }
         }
@@ -85,6 +92,11 @@ fn is_skipped_dir(name: &str) -> bool {
         name,
         ".git" | "target" | "node_modules" | ".venv" | "venv" | "dist" | "build" | ".hermes"
     )
+}
+
+/// Tool-owned files that are never scanned (see `collect_files`).
+fn is_skipped_file(name: &str) -> bool {
+    name == crate::baseline::BASELINE_FILENAME || name == crate::config::CONFIG_FILENAME
 }
 
 /// A NUL byte in the first 8 KiB marks the file as binary and it is not scanned.
@@ -134,5 +146,14 @@ mod tests {
         assert!(is_skipped_dir("target"));
         assert!(is_skipped_dir(".git"));
         assert!(!is_skipped_dir("src"));
+    }
+
+    #[test]
+    fn skips_tool_owned_files() {
+        // #16: the baseline file embeds finding snippets; scanning it
+        // would re-flag its own contents as new findings forever.
+        assert!(is_skipped_file(".upgrade-radar.baseline.json"));
+        assert!(is_skipped_file(".upgrade-radar.toml"));
+        assert!(!is_skipped_file("Cargo.toml"));
     }
 }

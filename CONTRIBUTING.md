@@ -34,6 +34,11 @@ Each rule ships positive and negative fixtures under `tests/fixtures/`. Add a
 fixture for any new behavior, and assert it from `tests/integration.rs`. A PR
 that changes a rule must update the expected fixture results.
 
+Behavior changes (CLI flags, config files, report shape) also need docs:
+update the relevant file under `docs/` and the README section it belongs
+to. Suppression and baseline behavior is documented in
+[`docs/SUPPRESSION-BASELINE.md`](docs/SUPPRESSION-BASELINE.md).
+
 ## Pull requests
 
 - Keep diffs focused; one rule or one behavior change per PR.

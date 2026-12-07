@@ -57,6 +57,30 @@ The path may be a project directory or a single file. A single file is
 scanned on its own, so `files_scanned` is 1 and the exit code reflects that
 file's findings alone.
 
+## Suppression and baseline mode
+
+To adopt the check as a CI gate without fixing every historical finding at
+once, acknowledge known findings instead of ignoring the gate:
+
+```toml
+# .upgrade-radar.toml at the project root (discovered automatically)
+[suppress]
+rules = ["SUR-1001"]       # hide every finding of this rule
+paths = ["src/legacy/**"]  # hide findings in these files
+```
+
+```bash
+# Record current findings; later runs fail only on new ones.
+stellar-upgrade-radar check /path/to/project --baseline-write
+stellar-upgrade-radar check /path/to/project   # exit 0 while nothing is new
+```
+
+Hidden findings are never silently dropped: they appear in the JSON
+report's `suppressed` array with the reason (`config: rule SUR-1001`,
+`config: path src/legacy/**`, or `baseline`), and the text output prints
+a suppressed count. Unknown rule ids, unknown fields, and malformed
+config fail with exit code 2. Full details: [`docs/SUPPRESSION-BASELINE.md`](docs/SUPPRESSION-BASELINE.md).
+
 ## Exit codes
 
 | Code | Meaning |
@@ -101,11 +125,11 @@ block per finding, and finally the report's notices — the static-analysis
 caveats that also appear in the JSON `notices` array and the SARIF report.
 
 `--format json` emits a stable-schema report. The shape is versioned by
-`schema_version` (currently `"1.0"`):
+`schema_version` (currently `"1.1"`):
 
 ```jsonc
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "tool": { "name": "stellar-upgrade-radar", "version": "0.1.0" },
   "target": { "path": ".", "protocol_version": 30, "protocol_name": "Bell", "scanned_at_epoch": 1728000000 },
   "summary": {

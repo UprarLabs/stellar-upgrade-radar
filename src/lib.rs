@@ -6,6 +6,8 @@
 //!   and returns a [`Report`].
 //! - [`report`], [`rules`], [`scan`], [`sources`] are exposed for tests.
 
+pub mod baseline;
+pub mod config;
 pub mod report;
 pub mod rules;
 pub mod sarif;
@@ -14,11 +16,29 @@ pub mod sources;
 
 use std::path::Path;
 
-use report::{Report, RuleDef, Severity};
+use baseline::Baseline;
+use config::Config;
+use report::{Report, RuleDef, Severity, SuppressedFinding};
 
 /// Severity floor returned as findings. Findings below this severity are
 /// omitted from the report (they still count toward nothing).
 pub fn analyze(root: &Path, min_severity: Severity) -> Report {
+    analyze_with(root, min_severity, &ScanOptions::default())
+}
+
+/// Options for [`analyze_with`]: a parsed `.upgrade-radar.toml` config and
+/// a loaded baseline file. Both are `None` for a plain scan.
+#[derive(Default)]
+pub struct ScanOptions<'a> {
+    pub config: Option<&'a Config>,
+    pub baseline: Option<&'a Baseline>,
+}
+
+/// Like [`analyze`], but applies config suppression and baseline filtering.
+/// Findings hidden by either land in `report.suppressed` with their reason
+/// (never silently dropped) and do not count toward `summary.findings` or
+/// the exit code; only visible findings fail a CI gate.
+pub fn analyze_with(root: &Path, min_severity: Severity, opts: &ScanOptions) -> Report {
     let mut report = Report::new(root.to_string_lossy().to_string(), rules_meta());
     let rules = rules::registry();
 
@@ -42,6 +62,20 @@ pub fn analyze(root: &Path, min_severity: Severity) -> Report {
             for finding in rule.scan(ctx) {
                 if finding.severity < min_severity {
                     continue;
+                }
+                if let Some(reason) = opts.config.and_then(|c| c.suppression_reason(&finding)) {
+                    report
+                        .suppressed
+                        .push(SuppressedFinding::new(&finding, reason));
+                    continue;
+                }
+                if let Some(baseline) = opts.baseline {
+                    if baseline.contains(&finding) {
+                        report
+                            .suppressed
+                            .push(SuppressedFinding::new(&finding, "baseline".to_string()));
+                        continue;
+                    }
                 }
                 let id = finding.rule_id.clone();
                 report.findings.push(finding);
@@ -74,6 +108,15 @@ pub fn analyze(root: &Path, min_severity: Severity) -> Report {
     );
 
     report
+}
+
+/// All rule ids the scanner knows, for config validation: a config that
+/// names an unknown rule is a typo, not a silent no-op.
+pub fn known_rule_ids() -> Vec<String> {
+    rules::registry()
+        .iter()
+        .map(|r| r.id().to_string())
+        .collect()
 }
 
 /// Build the rule catalogue header from the registered rule list.

@@ -601,7 +601,7 @@ fn report_carries_stable_rule_ids_and_evidence() {
         ids,
         vec!["SUR-1001", "SUR-1002", "SUR-1003", "SUR-1004", "SUR-1005", "SUR-1006",]
     );
-    assert_eq!(report.schema_version, "1.0");
+    assert_eq!(report.schema_version, "1.1");
     for f in &report.findings {
         assert!(!f.sources.is_empty(), "{} lacks sources", f.rule_id);
         assert!(f.line.is_some(), "{} lacks a line number", f.rule_id);
@@ -638,7 +638,7 @@ fn json_report_validates_against_published_schema() {
     );
     // The schema pins the current version; a version bump must update both
     // the emitter and the schema file.
-    assert_eq!(instance["schema_version"], "1.0");
+    assert_eq!(instance["schema_version"], "1.1");
     assert_eq!(
         schema["$id"].as_str().unwrap(),
         "https://github.com/UprarLabs/stellar-upgrade-radar/blob/main/docs/report.schema.json"
@@ -676,7 +676,7 @@ fn json_report_is_valid_and_well_formed() {
     let report = analyze(&fixtures_root(), Severity::Info);
     let json = serde_json::to_string_pretty(&report).expect("serialize");
     let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
-    assert_eq!(v["schema_version"], "1.0");
+    assert_eq!(v["schema_version"], "1.1");
     assert_eq!(v["tool"]["name"], "stellar-upgrade-radar");
     assert_eq!(v["target"]["protocol_version"], 30);
     assert_eq!(v["target"]["protocol_name"], "Bell");
@@ -724,7 +724,7 @@ fn cli_json_scan_exits_1_and_emits_parseable_json() {
         .expect("run");
     assert_eq!(out.status.code(), Some(1), "findings present => exit 1");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
-    assert_eq!(v["schema_version"], "1.0");
+    assert_eq!(v["schema_version"], "1.1");
     assert!(!v["findings"].as_array().unwrap().is_empty());
 }
 
@@ -1037,7 +1037,7 @@ fn cli_json_format_is_unchanged() {
         "--format",
         "json",
     ]);
-    assert_eq!(v["schema_version"], "1.0");
+    assert_eq!(v["schema_version"], "1.1");
     assert_eq!(v["tool"]["name"], "stellar-upgrade-radar");
     assert_eq!(v["target"]["protocol_version"], 30);
     assert_eq!(v["target"]["protocol_name"], "Bell");
@@ -1341,5 +1341,178 @@ fn cli_json_and_text_outputs_are_unchanged_by_sarif_work() {
         "JSON must keep the raw path: {files:?}"
     );
     assert!(files.contains(&"w_address_unsafe.rs"));
-    assert_eq!(v["schema_version"], "1.0");
+    assert_eq!(v["schema_version"], "1.1");
+}
+
+// --- Issue #16: `.upgrade-radar.toml` suppression and baseline mode ---
+
+/// A minimal project that triggers exactly one SUR-1001 finding: a strkey
+/// allowlist with >= 3 non-W chars and no W (same shape as the
+/// w_address_unsafe.rs fixture).
+fn sur16_project(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sur16_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("src/main.rs"),
+        "fn valid_prefix(c: char) -> bool {\n    ['G', 'M', 'C', 'B', 'X', 'T'].contains(&c)\n}\n",
+    )
+    .unwrap();
+    dir
+}
+
+fn run_cli_json(args: &[&str]) -> (Option<i32>, serde_json::Value, String) {
+    let out = Command::new(bin()).args(args).output().expect("run");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    (
+        out.status.code(),
+        v,
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+#[test]
+fn cli_config_suppresses_rule_by_id() {
+    // Issue #16 verification: config rules = ["SUR-1001"] hides the finding.
+    let dir = sur16_project("suppress_rule");
+    fs::write(
+        dir.join(".upgrade-radar.toml"),
+        "[suppress]\nrules = [\"SUR-1001\"]\n",
+    )
+    .unwrap();
+    let (code, v, _) = run_cli_json(&["check", dir.to_str().unwrap(), "--format", "json"]);
+    assert_eq!(code, Some(0), "suppressed finding must not fail the gate");
+    assert!(v["findings"].as_array().unwrap().is_empty());
+    assert_eq!(v["summary"]["findings"], 0);
+    // The report with a populated `suppressed` array must still validate
+    // against the published schema (schema_version 1.1 added it).
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../docs/report.schema.json")).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let errors: Vec<String> = validator.iter_errors(&v).map(|e| e.to_string()).collect();
+    assert!(
+        errors.is_empty(),
+        "report with suppressed failed schema: {errors:?}"
+    );
+    let suppressed = v["suppressed"].as_array().unwrap();
+    assert_eq!(suppressed.len(), 1);
+    assert_eq!(suppressed[0]["rule_id"], "SUR-1001");
+    assert!(
+        suppressed[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("config: rule SUR-1001"),
+        "reason must name the rule: {}",
+        suppressed[0]["reason"]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_config_suppresses_by_path() {
+    let dir = sur16_project("suppress_path");
+    fs::write(
+        dir.join(".upgrade-radar.toml"),
+        "[suppress]\npaths = [\"src/**\"]\n",
+    )
+    .unwrap();
+    let (code, v, _) = run_cli_json(&["check", dir.to_str().unwrap(), "--format", "json"]);
+    assert_eq!(code, Some(0));
+    assert!(v["findings"].as_array().unwrap().is_empty());
+    let suppressed = v["suppressed"].as_array().unwrap();
+    assert_eq!(suppressed.len(), 1);
+    assert!(
+        suppressed[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("config: path src/**"),
+        "reason must name the pattern: {}",
+        suppressed[0]["reason"]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_config_unknown_rule_exits_2() {
+    // A typo in a rule id must fail loudly, never silently widen a suppression.
+    let dir = sur16_project("bad_rule");
+    fs::write(
+        dir.join(".upgrade-radar.toml"),
+        "[suppress]\nrules = [\"SUR-9999\"]\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["check", dir.to_str().unwrap()])
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("SUR-9999"),
+        "stderr must name the bad id: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_config_malformed_toml_exits_2() {
+    let dir = sur16_project("bad_toml");
+    fs::write(dir.join(".upgrade-radar.toml"), "[suppress\nrules = [\n").unwrap();
+    let out = Command::new(bin())
+        .args(["check", dir.to_str().unwrap()])
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(".upgrade-radar.toml"),
+        "stderr must point at the config: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_baseline_write_then_clean_and_new_finding_fails() {
+    // Issue #16 verification: --baseline-write records current findings;
+    // the next run exits 0; a genuinely new finding still fails the gate.
+    let dir = sur16_project("baseline");
+    let root = dir.to_str().unwrap();
+
+    let (code, _, _) = run_cli_json(&["check", root, "--format", "json"]);
+    assert_eq!(code, Some(1), "one finding before baselining");
+
+    let (code, _, stderr) = run_cli_json(&["check", root, "--format", "json", "--baseline-write"]);
+    assert_eq!(
+        code,
+        Some(1),
+        "recording the baseline still reports the finding"
+    );
+    assert!(stderr.contains("baseline: recorded 1 finding"), "{stderr}");
+    let baseline_path = dir.join(".upgrade-radar.baseline.json");
+    assert!(baseline_path.exists(), "baseline file must be written");
+    let baseline: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&baseline_path).unwrap()).unwrap();
+    assert_eq!(baseline["version"], 1);
+    assert_eq!(baseline["findings"].as_array().unwrap().len(), 1);
+
+    let (code, v, _) = run_cli_json(&["check", root, "--format", "json"]);
+    assert_eq!(code, Some(0), "nothing new after baselining");
+    assert!(v["findings"].as_array().unwrap().is_empty());
+    let suppressed = v["suppressed"].as_array().unwrap();
+    assert_eq!(suppressed.len(), 1);
+    assert_eq!(suppressed[0]["reason"], "baseline");
+
+    // A new finding in a different file (different snippet/line) is new.
+    fs::write(
+        dir.join("src/extra.rs"),
+        "fn other(c: char) -> bool {\n    ['G', 'M', 'C', 'X'].contains(&c)\n}\n",
+    )
+    .unwrap();
+    let (code, v, _) = run_cli_json(&["check", root, "--format", "json"]);
+    assert_eq!(code, Some(1), "a new finding must fail the gate");
+    assert_eq!(v["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(v["findings"][0]["file"], "src/extra.rs");
+    assert_eq!(v["suppressed"].as_array().unwrap().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
 }

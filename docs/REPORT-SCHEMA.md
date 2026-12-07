@@ -6,7 +6,9 @@ is versioned by its `schema_version` field. The committed schema lives at
 `src/report.rs` emits for the current version. Consumers should gate on
 `schema_version` and refuse (or warn on) versions they do not understand.
 
-Current version: **`1.0`**.
+Current version: **`1.1`** (1.1 added the optional `suppressed` array for
+config/baseline-hidden findings — an additive, non-breaking change; see
+#16).
 
 ## What `schema_version` means
 
