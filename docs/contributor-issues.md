@@ -1,7 +1,7 @@
 # Contributor issue queue
 
 This file mirrors the live GitHub issue queue for `stellar-upgrade-radar`.
-It is kept in sync with the queue by the maintainer (last triage: 2026-11-29; re-synced 2026-11-30). The GitHub issues are the source of truth — this file is a
+It is kept in sync with the queue by the maintainer (last triage: 2026-11-29; re-synced 2026-11-30; Phase 1 wrap-up 2026-12-08). The GitHub issues are the source of truth — this file is a
 readable index, not a second copy of the issue bodies.
 
 Each open issue carries one `area:*` label, and every body states scope +
@@ -11,7 +11,7 @@ GitHub labels on this repo (maintainer decision, 2026-11-29). Issues labelled
 `good first issue` are the best-scoped, self-contained starting points for
 new contributors.
 
-## Open queue (triaged 2026-11-29; re-synced 2026-11-30)
+## Open queue (triaged 2026-11-29; re-synced 2026-11-30; Phase 1 wrap-up 2026-12-08)
 
 | # | Title | Area | Good first issue |
 |---|-------|------|------------------|
@@ -21,22 +21,29 @@ new contributors.
 | 19 | Multi-protocol packs: data-driven protocol definitions and a --protocol option | area:rules | |
 | 18 | Publish an ecosystem readiness scan: radar results on well-known public Stellar projects | area:docs | |
 | 17 | Build a structured regression corpus and a rule-author guide | area:docs | |
-| 16 | Add `.upgrade-radar.toml` suppression and baseline mode | area:cli | |
-| 15 | Publish a reusable GitHub Action for upgrade-readiness checks | area:ci | |
 | 14 | Detect stellar-xdr feature-flag use and verify decoder arm coverage (SUR-1003) | area:rules | |
 | 13 | Extend SUR-1001 to strkey-decoding call sites and prove M-address handling is not conflated | area:rules | |
-| 12 | Version the JSON report and publish a JSON Schema | area:report | ✅ |
 | 11 | Formalize the protocol source registry as a versioned, testable data file | area:sources | |
-| 10 | SARIF: partialFingerprints uniqueness for same-line findings is untested | area:sarif | ✅ |
 | 9 | SUR-1002: Rust Cargo.lock search bound is undocumented and untested at the boundary | area:dependencies | ✅ |
 | 8 | Tests: binary-file detection boundary (8 KiB NUL window) is untested | area:tests | ✅ |
-| 7 | SUR-1002: JavaScript lockfile search bound is undocumented and untested at the boundary | area:dependencies | |
 | 5 | SUR-1002: JavaScript rule does not distinguish dependencies from devDependencies/peerDependencies | area:dependencies | |
 | 3 | SUR-1003: ignore braces inside string/char literals when counting blocks | area:parser | |
 | 2 | SUR-1003: detect multiline match arms where pattern and `=>` are on different lines | area:rules | |
 | 1 | SUR-1002: degrade to manual_review when Cargo.lock lists multiple versions of the same crate | area:dependencies | |
 
-Open issues: 20; `good first issue` 4 (#8, #9, #10, #12).
+Open issues: 15; `good first issue` 2 (#8, #9).
+
+## Closed since the 2026-11-26 rejection (7)
+
+| # | Title | Closed | Commit |
+|---|-------|--------|--------|
+| 4 | CLI: scanning a single file path reports zero findings and exits 0 | 2026-11-27 | 27604e7 |
+| 6 | CLI: static-analysis notices are omitted from the default text output | 2026-11-27 | ccf4fe9 |
+| 12 | Version the JSON report and publish a JSON Schema | 2026-12-01 | 218aff4 |
+| 10 | SARIF: partialFingerprints uniqueness for same-line findings is untested | 2026-12-02 | 18be2b0 |
+| 15 | Publish a reusable GitHub Action for upgrade-readiness checks | 2026-12-04 | a8efcfa |
+| 7 | SUR-1002: JavaScript lockfile search bound is undocumented and untested at the boundary | 2026-12-05 | dc7068e |
+| 16 | Add `.upgrade-radar.toml` suppression and baseline mode | 2026-12-07 | ccb791f |
 
 Point estimates below are internal engineering estimates only — they are
 not approved Drips Wave points and must not be presented as such.
@@ -71,9 +78,9 @@ Internal estimate: Small (1-2 days).
 
 ---
 
-## ISSUE 2 — Stabilize the JSON report schema and add a schema document
+## ISSUE 2 — Stabilize the JSON report schema and add a schema document — ✅ CLOSED 2026-12-01 (commit 218aff4)
 
-**Live issue:** #12 · **Area:** area:report · **Good first issue**
+**Live issue:** #12 · **Area:** area:report · **Good first issue** (closed)
 
 **Title:** Version the JSON report and publish a JSON Schema
 
@@ -167,7 +174,7 @@ Internal estimate: Medium-Large (3-6 days).
 
 ---
 
-## ISSUE 6 — GitHub Action integration
+## ISSUE 6 — GitHub Action integration — ✅ CLOSED 2026-12-04 (commit a8efcfa)
 
 **Live issue:** #15 · **Area:** area:ci
 
@@ -189,7 +196,7 @@ Internal estimate: Small (1-2 days).
 
 ---
 
-## ISSUE 7 — Baseline and suppression support
+## ISSUE 7 — Baseline and suppression support — ✅ CLOSED 2026-12-07 (commit ccb791f)
 
 **Live issue:** #16 · **Area:** area:cli
 
