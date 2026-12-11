@@ -172,6 +172,15 @@ impl SuppressedFinding {
     }
 }
 
+/// A file the scanner could not read as text. Never silently dropped: a
+/// scan that skipped files is not a clean scan of those files.
+#[derive(Serialize, Debug, Clone)]
+pub struct SkippedFile {
+    pub file: String,
+    /// `binary`, `non-utf8`, `unreadable`, or `symlink`.
+    pub reason: String,
+}
+
 /// Metadata describing a rule that is always included in the report header,
 /// independent of whether any file triggered it.
 #[derive(Serialize)]
@@ -249,9 +258,21 @@ pub struct Report {
     /// Omitted when empty; `summary` counts only visible findings.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub suppressed: Vec<SuppressedFinding>,
+    /// Files that could not be scanned (binary / non-UTF8 / unreadable /
+    /// symlink). Omitted when empty. Added in schema 1.2 (additive).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedFile>,
     pub rules: Vec<RuleDef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
+    /// Errors that make this report incomplete or unsuppressed (baseline
+    /// load failure, scan scope not established, nothing scannable).
+    /// Never a JSON field: schema 1.2 forbids extra properties, so each
+    /// error is also carried in `notices` with an `ERROR:` prefix (see
+    /// [`Report::push_error`]); this typed copy drives the CLI exit code
+    /// and SARIF `executionSuccessful`/notifications.
+    #[serde(skip)]
+    pub errors: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -271,7 +292,7 @@ pub struct TargetMeta {
 impl Report {
     pub fn new(path: String, rules: Vec<RuleDef>) -> Self {
         Self {
-            schema_version: "1.1".to_string(),
+            schema_version: "1.2".to_string(),
             tool: ToolMeta {
                 name: "stellar-upgrade-radar",
                 version: env!("CARGO_PKG_VERSION"),
@@ -294,8 +315,22 @@ impl Report {
             },
             findings: Vec::new(),
             suppressed: Vec::new(),
+            skipped: Vec::new(),
             rules,
             notices: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Record an error that must not let the report look clean or
+    /// complete: typed in `errors`, and visible in JSON/text as an
+    /// `ERROR:` notice (schema 1.2 has no error field and forbids extra
+    /// properties). An empty findings list beside such a notice is never
+    /// a clean result.
+    pub fn push_error(&mut self, msg: String) {
+        if !self.errors.contains(&msg) {
+            self.notices.push(format!("ERROR: {msg}"));
+            self.errors.push(msg);
         }
     }
 }
@@ -329,9 +364,9 @@ mod tests {
     }
 
     #[test]
-    fn report_schema_is_1_1() {
+    fn report_schema_is_1_2() {
         let r = Report::new(".".to_string(), Vec::new());
-        assert_eq!(r.schema_version, "1.1");
+        assert_eq!(r.schema_version, "1.2");
         assert_eq!(r.target.protocol_version, 30);
         assert_eq!(r.target.protocol_name, "Bell");
     }

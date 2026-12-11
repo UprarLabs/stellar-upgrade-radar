@@ -601,7 +601,7 @@ fn report_carries_stable_rule_ids_and_evidence() {
         ids,
         vec!["SUR-1001", "SUR-1002", "SUR-1003", "SUR-1004", "SUR-1005", "SUR-1006",]
     );
-    assert_eq!(report.schema_version, "1.1");
+    assert_eq!(report.schema_version, "1.2");
     for f in &report.findings {
         assert!(!f.sources.is_empty(), "{} lacks sources", f.rule_id);
         assert!(f.line.is_some(), "{} lacks a line number", f.rule_id);
@@ -638,7 +638,7 @@ fn json_report_validates_against_published_schema() {
     );
     // The schema pins the current version; a version bump must update both
     // the emitter and the schema file.
-    assert_eq!(instance["schema_version"], "1.1");
+    assert_eq!(instance["schema_version"], "1.2");
     assert_eq!(
         schema["$id"].as_str().unwrap(),
         "https://github.com/UprarLabs/stellar-upgrade-radar/blob/main/docs/report.schema.json"
@@ -672,11 +672,75 @@ fn published_schema_rejects_missing_and_unknown_fields() {
 }
 
 #[test]
+fn error_bearing_report_keeps_schema_1_2_and_fails_sarif_invocation() {
+    // Report/error contract, independent of scanner and CLI wiring: a
+    // report carrying an error must not look like a clean, successful run
+    // in either machine-readable format.
+    use stellar_upgrade_radar::report::Report;
+    use stellar_upgrade_radar::sarif::to_sarif;
+
+    let mut report = Report::new(".".to_string(), Vec::new());
+    assert_eq!(report.schema_version, "1.2");
+    let clean = to_sarif(&report);
+    assert_eq!(
+        clean["runs"][0]["invocations"][0]["executionSuccessful"], true,
+        "a report without errors is a successful SARIF invocation"
+    );
+
+    // Identical errors are recorded once, in the typed field and in notices.
+    report.push_error("scan scope incomplete".to_string());
+    report.push_error("scan scope incomplete".to_string());
+    assert_eq!(report.errors, vec!["scan scope incomplete".to_string()]);
+    assert_eq!(
+        report.notices,
+        vec!["ERROR: scan scope incomplete".to_string()]
+    );
+
+    let instance = serde_json::to_value(&report).expect("serialize");
+    assert_eq!(instance["schema_version"], "1.2");
+    assert!(
+        instance.get("errors").is_none(),
+        "errors is an in-memory field, never a JSON property: {instance}"
+    );
+    assert_eq!(
+        instance["notices"],
+        serde_json::json!(["ERROR: scan scope incomplete"])
+    );
+    // Structural validity only: the schema accepting this report does not
+    // make the scan successful; the ERROR notice above is what says so.
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../docs/report.schema.json"))
+            .expect("committed schema parses");
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let errors: Vec<String> = validator
+        .iter_errors(&instance)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "error-bearing report failed schema validation: {errors:?}"
+    );
+
+    let sarif = to_sarif(&report);
+    let invocation = &sarif["runs"][0]["invocations"][0];
+    assert_eq!(
+        invocation["executionSuccessful"], false,
+        "a report with errors is not a successful SARIF invocation"
+    );
+    let notifications = invocation["toolExecutionNotifications"]
+        .as_array()
+        .expect("error notification present");
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["level"], "error");
+    assert_eq!(notifications[0]["message"]["text"], "scan scope incomplete");
+}
+
+#[test]
 fn json_report_is_valid_and_well_formed() {
     let report = analyze(&fixtures_root(), Severity::Info);
     let json = serde_json::to_string_pretty(&report).expect("serialize");
     let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
-    assert_eq!(v["schema_version"], "1.1");
+    assert_eq!(v["schema_version"], "1.2");
     assert_eq!(v["tool"]["name"], "stellar-upgrade-radar");
     assert_eq!(v["target"]["protocol_version"], 30);
     assert_eq!(v["target"]["protocol_name"], "Bell");
@@ -724,7 +788,7 @@ fn cli_json_scan_exits_1_and_emits_parseable_json() {
         .expect("run");
     assert_eq!(out.status.code(), Some(1), "findings present => exit 1");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
-    assert_eq!(v["schema_version"], "1.1");
+    assert_eq!(v["schema_version"], "1.2");
     assert!(!v["findings"].as_array().unwrap().is_empty());
 }
 
@@ -1037,7 +1101,7 @@ fn cli_json_format_is_unchanged() {
         "--format",
         "json",
     ]);
-    assert_eq!(v["schema_version"], "1.1");
+    assert_eq!(v["schema_version"], "1.2");
     assert_eq!(v["tool"]["name"], "stellar-upgrade-radar");
     assert_eq!(v["target"]["protocol_version"], 30);
     assert_eq!(v["target"]["protocol_name"], "Bell");
@@ -1341,7 +1405,7 @@ fn cli_json_and_text_outputs_are_unchanged_by_sarif_work() {
         "JSON must keep the raw path: {files:?}"
     );
     assert!(files.contains(&"w_address_unsafe.rs"));
-    assert_eq!(v["schema_version"], "1.1");
+    assert_eq!(v["schema_version"], "1.2");
 }
 
 // --- Issue #16: `.upgrade-radar.toml` suppression and baseline mode ---
