@@ -56,15 +56,43 @@ impl Config {
     /// Load the config for a scan root. Returns `Ok(None)` when no config
     /// file exists; `Err` with a helpful message on malformed content.
     pub fn load_from_root(root: &Path) -> Result<Option<Config>, String> {
+        // Library convenience: classifies the root itself. The CLI uses
+        // its snapshot plus `load_from_directory`, so a root that changed
+        // type cannot redirect config discovery to another directory.
         let dir = if root.is_file() {
-            root.parent().unwrap_or(Path::new("."))
+            match root.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            }
         } else {
             root
         };
+        Self::load_from_directory(dir)
+    }
+
+    /// Load the config in exactly this directory; never re-classifies it.
+    pub fn load_from_directory(dir: &Path) -> Result<Option<Config>, String> {
         let path = dir.join(CONFIG_FILENAME);
-        let Ok(text) = fs::read_to_string(&path) else {
+        // Fail closed: a symlinked config or one canonicalizing outside
+        // the scan root is a hard error, never silently followed.
+        let Ok(root_canon) = dir.canonicalize() else {
             return Ok(None);
         };
+        let path = match crate::scan::validated_companion(&root_canon, &path) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(None),
+            // An unreadable root is reported by the scan itself; a config
+            // that cannot even be statted must not suppress that report.
+            Err(why) if why.starts_with("cannot stat") => return Ok(None),
+            Err(why) => {
+                return Err(format!(
+                    "{CONFIG_FILENAME} at {} refused: {why}",
+                    path.display()
+                ))
+            }
+        };
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {CONFIG_FILENAME} at {}: {e}", path.display()))?;
         let config: Config = toml::from_str(&text)
             .map_err(|e| format!("invalid {CONFIG_FILENAME} at {}: {e}", path.display()))?;
         Ok(Some(config))
@@ -84,7 +112,17 @@ impl Config {
                 ));
             }
         }
+        if self.suppress.paths.len() > MAX_GLOB_PATTERNS {
+            return Err(format!(
+                "more than {MAX_GLOB_PATTERNS} path patterns in [{CONFIG_FILENAME}] [suppress].paths"
+            ));
+        }
         for pattern in &self.suppress.paths {
+            if pattern.len() > MAX_GLOB_PATTERN_BYTES {
+                return Err(format!(
+                    "path pattern exceeds {MAX_GLOB_PATTERN_BYTES} bytes in [{CONFIG_FILENAME}] [suppress].paths"
+                ));
+            }
             if pattern.is_empty() {
                 return Err(format!(
                     "empty path pattern in [{CONFIG_FILENAME}] [suppress].paths"
@@ -123,47 +161,109 @@ impl Config {
 /// - anything else must match the whole path exactly
 pub fn path_matches(pattern: &str, path: &str) -> bool {
     if let Some(dir) = pattern.strip_suffix('/') {
-        return path.starts_with(dir);
+        // Directory boundary: `src/legacy/` must not match `src/legacy2/...`.
+        return path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'));
     }
     glob_match(pattern.as_bytes(), path.as_bytes())
 }
 
+/// Hard limits for untrusted glob patterns (`.gitignore`, config paths).
+pub(crate) const MAX_GLOB_PATTERN_BYTES: usize = 512;
+pub(crate) const MAX_GLOB_PATTERNS: usize = 1000;
+
+#[derive(Clone, Copy)]
+enum GlobToken {
+    Byte(u8),
+    /// `*`: any run except `/`.
+    Star,
+    /// `**`: any run including `/`.
+    GlobStar,
+    /// `**/`: any run, with the slash also allowed to match zero directories.
+    GlobStarSlash,
+}
+
+fn glob_tokens(pattern: &[u8]) -> Vec<GlobToken> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < pattern.len() {
+        if pattern[i..].starts_with(b"**/") {
+            out.push(GlobToken::GlobStarSlash);
+            i += 3;
+        } else if pattern[i..].starts_with(b"**") {
+            out.push(GlobToken::GlobStar);
+            i += 2;
+        } else if pattern[i] == b'*' {
+            out.push(GlobToken::Star);
+            i += 1;
+        } else {
+            out.push(GlobToken::Byte(pattern[i]));
+            i += 1;
+        }
+    }
+    out
+}
+
 fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
-    // Recursive matcher; patterns are short config values, so the
-    // exponential worst case is not a concern here.
-    if pattern.is_empty() {
-        return text.is_empty();
+    glob_match_counted(pattern, text).0
+}
+
+/// Dynamic-programming glob matcher. Work is deterministic and bounded:
+/// exactly `(tokens + 1) * (text_len + 1)` cells are visited, each in O(1),
+/// so adversarial patterns such as `*a*a*...*b` cannot cause exponential
+/// backtracking. Returns the cell count so tests can assert the bound
+/// directly instead of relying on a timeout. Oversized patterns match
+/// nothing (fail closed, never match-all); callers that accept user
+/// patterns reject them earlier with a clear error.
+fn glob_match_counted(pattern: &[u8], text: &[u8]) -> (bool, usize) {
+    if pattern.len() > MAX_GLOB_PATTERN_BYTES {
+        return (false, 0);
     }
-    if pattern.len() >= 2 && pattern[0] == b'*' && pattern[1] == b'*' {
-        // `**` matches any run, including `/`. When followed by `/`, the
-        // slash may also match zero directories, so `**/a.rs` matches `a.rs`.
-        let rest = &pattern[2..];
-        for i in 0..=text.len() {
-            if glob_match(rest, &text[i..]) {
-                return true;
+    let tokens = glob_tokens(pattern);
+    let n = text.len();
+    let mut dp = vec![vec![false; n + 1]; tokens.len() + 1];
+    dp[0][0] = true;
+    let mut cells = 0usize;
+    for t in 0..=tokens.len() {
+        for i in 0..=n {
+            cells += 1;
+            if !dp[t][i] || t == tokens.len() {
+                continue;
             }
-            if rest.first() == Some(&b'/') && glob_match(&rest[1..], &text[i..]) {
-                return true;
+            match tokens[t] {
+                GlobToken::Byte(b) => {
+                    if i < n && text[i] == b {
+                        dp[t + 1][i + 1] = true;
+                    }
+                }
+                GlobToken::Star => {
+                    dp[t + 1][i] = true;
+                    if i < n && text[i] != b'/' {
+                        dp[t][i + 1] = true;
+                    }
+                }
+                GlobToken::GlobStar => {
+                    dp[t + 1][i] = true;
+                    if i < n {
+                        dp[t][i + 1] = true;
+                    }
+                }
+                GlobToken::GlobStarSlash => {
+                    // Zero directories (slash skipped), slash consumed, or
+                    // keep consuming any character including `/`.
+                    dp[t + 1][i] = true;
+                    if i < n && text[i] == b'/' {
+                        dp[t + 1][i + 1] = true;
+                    }
+                    if i < n {
+                        dp[t][i + 1] = true;
+                    }
+                }
             }
         }
-        return false;
     }
-    if pattern[0] == b'*' {
-        // Single `*`: any run except `/`.
-        for i in 0..=text.len() {
-            if text[..i].contains(&b'/') {
-                break;
-            }
-            if glob_match(&pattern[1..], &text[i..]) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if text.is_empty() || pattern[0] != text[0] {
-        return false;
-    }
-    glob_match(&pattern[1..], &text[1..])
+    (dp[tokens.len()][n], cells)
 }
 
 #[cfg(test)]
@@ -260,5 +360,55 @@ mod tests {
         assert!(!path_matches("src/", "lib/a.rs"));
         assert!(path_matches("*.toml", "Cargo.toml"));
         assert!(!path_matches("*.toml", "sub/Cargo.toml"));
+    }
+
+    #[test]
+    fn directory_prefix_respects_boundary() {
+        assert!(path_matches("src/legacy/", "src/legacy/a.rs"));
+        assert!(!path_matches("src/legacy/", "src/legacy2/a.rs"));
+        assert!(!path_matches("src/legacy/", "src/legacy"));
+    }
+
+    #[test]
+    fn glob_adversarial_work_is_deterministically_bounded() {
+        // Review probe: recursive matcher timed out >10s on this shape.
+        let pattern = format!("{}*b", "*a".repeat(20));
+        let text = "a".repeat(60);
+        let (matched, cells) = glob_match_counted(pattern.as_bytes(), text.as_bytes());
+        assert!(!matched);
+        // Exact bound, not a timeout: (tokens + 1) * (text + 1) cells.
+        let tokens = glob_tokens(pattern.as_bytes()).len();
+        assert_eq!(cells, (tokens + 1) * (text.len() + 1));
+        assert!(cells <= (MAX_GLOB_PATTERN_BYTES + 1) * (text.len() + 1));
+        // Positive adversarial shape still matches.
+        assert!(glob_match(
+            pattern.as_bytes(),
+            format!("{text}b").as_bytes()
+        ));
+    }
+
+    #[test]
+    fn glob_semantics_preserved_and_oversized_matches_nothing() {
+        assert!(path_matches("**/a.rs", "a.rs"));
+        assert!(path_matches("a/**/b", "a/b"));
+        assert!(path_matches("a/**/b", "a/x/y/b"));
+        assert!(path_matches("src/**", "src/"));
+        assert!(!path_matches("*.rs", "a/b.rs"));
+        assert!(path_matches("a?c", "a?c")); // unsupported syntax is literal
+        assert!(!path_matches("a?c", "abc"));
+        let huge = "*".repeat(MAX_GLOB_PATTERN_BYTES + 1);
+        assert!(!path_matches(&huge, "anything.rs"));
+    }
+
+    #[test]
+    fn config_glob_limits_are_clear_errors() {
+        let mut cfg = Config::default();
+        cfg.suppress.paths = vec!["*".repeat(MAX_GLOB_PATTERN_BYTES + 1)];
+        assert!(cfg.validate(&known_rules()).unwrap_err().contains("bytes"));
+        cfg.suppress.paths = (0..=MAX_GLOB_PATTERNS).map(|i| format!("f{i}")).collect();
+        assert!(cfg
+            .validate(&known_rules())
+            .unwrap_err()
+            .contains("patterns"));
     }
 }
