@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["UprarLabs contributors"]
 license = "MIT OR Apache-2.0"
-description = "Evidence-driven static analysis for Stellar protocol upgrade compatibility."
+description = "Narrow static linter for six named Stellar Protocol 30 source-code and dependency patterns."
 repository = "https://github.com/UprarLabs/stellar-upgrade-radar"
 
 [[bin]]

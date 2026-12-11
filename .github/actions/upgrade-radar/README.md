@@ -92,7 +92,7 @@ with two reproducibility guardrails:
   cargo itself decides what to rebuild from the restored `target/`.
 
 Tradeoff, stated plainly: a cold-cache run pays a full release build
-(roughly 2–4 minutes on a GitHub-hosted runner); a prebuilt binary would be
+(hosted timing NOT TESTED); a prebuilt binary would be
 seconds. When release binaries ship, this Action should switch to downloading
 a checksummed binary for the runner's platform and keep the source build only
 as a fallback.
@@ -111,23 +111,16 @@ essentially uncovered and events/indexers and infrastructure are absent. It
 does not replace integration testing against a Protocol 30 node or SDK. See
 the project README's "Current limitations" and `docs/RULES.md`.
 
-## Linting
+## Verification status
 
-The example workflow and the self-check workflow are linted with
-[actionlint](https://github.com/rhysd/actionlint) (`v1.7.12`, clean):
-
-```sh
-actionlint .github/actions/upgrade-radar/example-workflow.yml \
-  .github/workflows/upgrade-radar.yml
-```
-
-`action.yml` itself is a documented exemption from actionlint: actionlint
-only parses workflow files, and passing it an Action definition makes it
-demand `jobs`/`on` sections that an Action never has (verified with v1.7.12).
-The Action definition is instead validated by YAML parsing plus the
-self-check workflow below, which executes it end-to-end on every push.
-
-The self-check workflow (`.github/workflows/upgrade-radar.yml`) dogfoods this
-Action against the repo's own `examples/ready` (clean), `examples/not-ready`
-(findings, asserted), a malformed-companion fixture (the step must fail),
-and a medium-only fixture at `min-severity: high` (clean).
+The check script (`run-check.sh`) is tested locally against the real binary
+(clean/findings/error mapping, invalid input, hostile paths), and the YAML
+parses. **GitHub-hosted runtime is NOT TESTED**: this contract has not been
+pushed, so composite output plumbing (including outputs from a failed step),
+cache, and toolchain behaviour on a runner are unproven. The configured
+self-check workflow (`.github/workflows/upgrade-radar.yml`) covers
+`examples/ready` (clean), `examples/not-ready` (findings, asserted), a
+malformed-companion fixture (the step must fail), and a medium-only fixture
+at `min-severity: high` (clean) — configured, not yet hosted-proven.
+Local-path use is not Marketplace availability, and no immutable public pin
+is available yet.

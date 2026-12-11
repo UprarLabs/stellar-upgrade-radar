@@ -1,13 +1,17 @@
-# Contributor issue queue
+# Contributor issue queue — historical snapshot
 
-This file mirrors the live GitHub issue queue for `stellar-upgrade-radar`.
-It is kept in sync with the queue by the maintainer (last triage: 2026-11-29; re-synced 2026-11-30; Phase 1 wrap-up 2026-12-08). The GitHub issues are the source of truth — this file is a
-readable index, not a second copy of the issue bodies.
+> **Historical, not current.** This is a 2026-12-08 snapshot of the queue,
+> kept for reference. Its premises predate later detection, baseline, and
+> Action changes and report schema 1.2; several issues may be partly or
+> wholly obsolete (Cargo multiple versions and lockfile bounds, braces in
+> literals, peer/dev dependency handling, and the `MS_CLOSE_TIME` premise all
+> changed). The live GitHub issues are the source of truth, and this file has
+> not been re-triaged or re-verified against them. Re-triage before assigning
+> anything; do not read counts, labels, or dates below as current. Product
+> claims in `README.md` and `RULES.md` win over this file.
 
 Each open issue carries one `area:*` label, and every body states scope +
-acceptance criteria. Complexity/points (Trivial 100 / Medium 150 / High 200)
-are set in the Drips app when an issue is added to a Wave — they are not
-GitHub labels on this repo (maintainer decision, 2026-11-29). Issues labelled
+acceptance criteria. Complexity labels are not used on GitHub issues in this repo. Issues labelled
 `good first issue` are the best-scoped, self-contained starting points for
 new contributors.
 
@@ -33,7 +37,7 @@ new contributors.
 
 Open issues: 15; `good first issue` 2 (#8, #9).
 
-## Closed since the 2026-11-26 rejection (7)
+## Closed in that period (7, historical)
 
 | # | Title | Closed | Commit |
 |---|-------|--------|--------|
@@ -44,9 +48,6 @@ Open issues: 15; `good first issue` 2 (#8, #9).
 | 15 | Publish a reusable GitHub Action for upgrade-readiness checks | 2026-12-04 | a8efcfa |
 | 7 | SUR-1002: JavaScript lockfile search bound is undocumented and untested at the boundary | 2026-12-05 | dc7068e |
 | 16 | Add `.upgrade-radar.toml` suppression and baseline mode | 2026-12-07 | ccb791f |
-
-Point estimates below are internal engineering estimates only — they are
-not approved Drips Wave points and must not be presented as such.
 
 Each issue lists independent acceptance criteria so a contributor can take it
 as a self-contained task.
@@ -105,7 +106,7 @@ Internal estimate: Small-Medium.
 
 **Title:** Ground SUR-1002 for JS/Python/Go/Elixir SDKs with verified Protocol 30 minimums
 
-**Status:** implemented in `src/rules/dependency_sdk.rs` (uncommitted working tree).
+**Status:** implemented in `src/rules/dependency_sdk.rs` (historical entry; behavior has since changed — see `docs/RULES.md`).
 
 **Body:**
 `SUR-1002` compares Rust crate majors (`stellar-xdr`, `soroban-sdk`) against
@@ -115,14 +116,15 @@ Python (`stellar-sdk`), Go (`github.com/stellar/go-stellar-sdk`) and Elixir
 manifest+lockfile check with fixtures.
 
 Acceptance criteria — all met:
-- `docs/PROTOCOL-SOURCES.md` records each ecosystem's verified Protocol 30
-  release line with a citation URL (JS v17.3.0 / v16.4.0 LTS; Go v0.8.0;
-  Python and Elixir: none released).
+- `docs/PROTOCOL-SOURCES.md` records each ecosystem's dated Protocol 30
+  line with a citation URL (corrected: JS Ready only 17.3+ within major 17,
+  16.4.0 not Ready and 16.4.1+/16.5+ unverified; Go 0.8+ within 0.x;
+  Python and Elixir: none verified as of 2026-10).
 - `SUR-1002` flags pre-Protocol-30 versions for JS and Go (Medium/Static), with
   negative fixtures proving current versions pass; Python and Elixir are
   manual-review because no verified Protocol 30 release exists.
 - Sources are attached to each finding.
-- Tests pass (99 total).
+- Tests passed at the time (99 total then; not the current count).
 
 Internal estimate: Medium (2-4 days). — closed.
 
@@ -159,7 +161,9 @@ Internal estimate: Small (1-3 days).
 **Title:** Detect stellar-xdr feature-flag use and verify decoder arm coverage
 
 **Body:**
-`stellar-xdr` gates the CAP-88 arms behind the `MS_CLOSE_TIME` feature flag.
+[Premise needs re-checking: the 2026-10 check in `docs/COMPETITORS.md` found
+no `MS_CLOSE_TIME` consumer feature in the released crate.] The issue as
+written claims `stellar-xdr` gates the CAP-88 arms behind that flag.
 Extend `SUR-1003` to (a) flag projects that enable `stellar-xdr` without the
 millisecond feature, and (b) verify that decoder sites handle the two new arms.
 Use fixtures and keep the false-positive rate auditable.
@@ -167,7 +171,8 @@ Use fixtures and keep the false-positive rate auditable.
 Acceptance criteria:
 - A fixture where stellar-xdr is used without the ms feature produces a finding.
 - A fixture where all four arms are handled produces no finding.
-- Numeric-discriminant matches remain `manual_review`, Low severity.
+- Numeric-discriminant matches are manual-review (JSON `manualreview`), Low
+  severity, in current code; named-arm and panicking-wildcard cases can be High.
 - Tests pass; `docs/RULES.md` limitations updated.
 
 Internal estimate: Medium-Large (3-6 days).

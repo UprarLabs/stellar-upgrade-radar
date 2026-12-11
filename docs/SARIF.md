@@ -1,9 +1,14 @@
 # SARIF 2.1.0 emitter — design note
 
-`--format sarif` emits a minimal SARIF 2.1.0 run built with the existing
-`serde_json` (no new dependency). `--format json` is unchanged
-(`schema_version: 1.0`, same shape and semantics), and the default format is
-still `text`.
+`--format sarif` emits a minimal, SARIF-2.1.0-**shaped** run built with the
+existing `serde_json` (no new dependency). It has **not** been validated
+against the external SARIF 2.1.0 meta-schema — see "Conformance limitation"
+below; do not read this document as a conformance claim. `--format json`
+is at `schema_version: 1.2`; SARIF carries neither the JSON `suppressed`
+array (suppressed findings are omitted) nor a `skipped` array; skipped
+files and report errors are standard invocation notifications (below), and
+the default format is
+`text`.
 
 ## Severity → level mapping
 
@@ -12,23 +17,27 @@ severities, so the mapping is a **documented policy decision**, not automatic:
 
 | Severity | SARIF `level` | Rationale |
 |----------|---------------|-----------|
-| Critical | `error` | definite break |
-| High     | `error` | definite break (e.g. `stellar-xdr` below the Protocol 30 line) |
+| Critical | `error` | highest scanner severity (no rule currently emits it) |
+| High     | `error` | matched high-severity pattern (e.g. `stellar-xdr` below the Protocol 30 line) — evidence to confirm, not a proven break |
 | Medium   | `warning` | evidence-backed risk, not proven |
 | Low      | `note` | candidate for review |
 | Info     | `none` | **policy decision**: the scanner treats Info as "informational, not a problem", and SARIF `none` means the result does not indicate a problem |
 
-The original `severity`, `confidence` and `kind` are preserved verbatim in
-`result.properties`, so the coarser SARIF `level` loses no information and
-`manual_review` findings are never silently promoted to an error.
+The original `severity`, `confidence` and `kind` are preserved in
+`result.properties` (kind spelled `manual_review` here; the JSON wire value
+is `manualreview`), so the coarser SARIF `level` loses no severity
+information. Current manual-review branches are Low, hence `note`; the
+mapping itself is by severity, not by kind.
 
 ## Column / location
 
 - `runs[0].columnKind` = `unicodeCodePoints`.
-- The internal `Finding.column` is a **1-based byte offset** within the
-  (trimmed) snippet line. It is converted to a **1-based Unicode code-point
-  column** before emission (`byte_col_to_codepoint_col`), so the column matches
-  the snippet exactly. This is a conversion, not a relabelling.
+- The internal `Finding.column` (currently set only by SUR-1001) is a
+  **1-based byte offset** within the **trimmed** snippet line. It is converted
+  to a **1-based Unicode code-point column** before emission
+  (`byte_col_to_codepoint_col`), so the column matches the trimmed snippet —
+  not necessarily the raw indented source line, which consumers should not
+  assume. This is a conversion, not a relabelling.
 - Exact for ASCII and tabs; a byte offset that lands inside a multibyte UTF-8
   character is mapped to that character's start (see `src/sarif.rs`).
 - `artifactLocation.uri` is the **percent-encoded relative file URI** of the
@@ -44,28 +53,28 @@ The original `severity`, `confidence` and `kind` are preserved verbatim in
 - `partialFingerprints["stellarUpgradeRadarStableId"]` is a stable,
   **non-cryptographic** FNV-1a 64 hash of `(rule_id, file, line, snippet)`. It
   is a matching id for baselines/dedup — it is **not** a cryptographic hash.
-- **Uniqueness (issue #10):** the fingerprint is unique per
-  `(rule_id, file, line, snippet)` tuple — two findings that differ in any of
-  those four fields get distinct fingerprints. In particular, two findings on
-  the **same line** with **different snippets** (e.g. a rule later extended to
-  report twice on one line) do **not** collide, so suppressing one does not
-  suppress the other. This is pinned by the
-  `stable_id_differs_for_same_line_different_snippet` unit test in
-  `src/sarif.rs`.
-- **Known limitation:** `column` is **not** part of the hash input, so two
-  findings identical in `(rule_id, file, line, snippet)` but at different
-  columns would share a fingerprint. No rule currently emits two such
-  findings, and adding the column would change every existing fingerprint
-  (invalidating baselines), so this is documented rather than changed. It is
-  pinned by the `stable_id_collides_when_only_column_differs` unit test.
-- SARIF output is deterministic across runs (unlike the JSON report, which
-  carries `scanned_at_epoch`).
+- **Not unique (issue #10, corrected):** a 64-bit FNV-1a hash can collide,
+  and `column` is not part of the input, so findings identical in
+  `(rule_id, file, line, snippet)` at different columns share a fingerprint
+  (possible in principle, e.g. two SUR-1001 strategies on one line). Tests
+  prove only selected examples: same-line different-snippet findings differ,
+  and column-only differences collide. Treat it as a deterministic matching
+  id, not a unique identity.
+- For the same tree and options, SARIF output carries no timestamp (unlike
+  the JSON report's `scanned_at_epoch`); determinism is pinned by a test on
+  a fixture, not proven for all inputs.
 
 ## Notices
 
-`Report.notices` are emitted under `runs[0].properties.notices` (documented)
-rather than as notification descriptors, to avoid referencing a
-`reportingDescriptor` that is not defined in the run.
+`Report.notices` are emitted under `runs[0].properties.notices`.
+`runs[0].invocations[0].executionSuccessful` is `false` whenever the report
+carries an error (baseline unavailable, scan scope incomplete including
+unlistable directories, malformed validated structured manifest or consulted companion (refused text lockfiles included), root changed,
+nothing scannable beside skipped files, refused baseline refresh); an
+ordinary protected-no-error state is not represented; `toolExecutionNotifications` carries one `level: "error"`
+notification per error and one `level: "warning"` per skipped file, with no
+descriptor references. A consumer that ignores invocations can still misread
+an errored run as empty — the CLI exit code is 2 either way.
 
 - **Conformance limitation**
 
@@ -79,8 +88,9 @@ invariants asserted in `src/sarif.rs` and `tests/integration.rs`:
 - every `result.ruleId` references `driver.rules` and `ruleIndex` matches.
 - `message.text` present; `level ∈ {error, warning, note, none}`.
 - `manual_review` results are preserved with `properties.kind`.
-- locations carry `startLine`, and `startColumn` matches the snippet.
-- deterministic output and stable fingerprints.
+- locations carry `startLine`, and `startColumn` (when present) matches the
+  trimmed snippet.
+- repeatable output and stable fingerprints on the tested fixtures.
 
 A full schema-conformance check against the SARIF 2.1.0 meta-schema remains
 **not verified**.
@@ -91,7 +101,7 @@ A full schema-conformance check against the SARIF 2.1.0 meta-schema remains
   tab, multibyte), URI percent-encoding, fingerprint stability, fingerprint
   uniqueness for same-line/different-snippet findings (and the documented
   column limitation), top-level structure.
-- Integration (real CLI): SARIF well-formedness, `manual_review` preservation,
+- Integration (real CLI): SARIF parseability/structure, `manual_review` preservation,
   JSON regression, determinism, fingerprint stability, location/column
   consistency, URI percent-encoding for paths with spaces/reserved characters,
   and code-point columns for non-ASCII lines.
@@ -101,14 +111,28 @@ A full schema-conformance check against the SARIF 2.1.0 meta-schema remains
 Run the scanner and save the report as a CI artifact:
 
 ```bash
+# Exit 1 = findings (report still valid); 2 = incomplete/errored, never
+# upload it as a clean run. Do not use `|| true`.
+set +e
 stellar-upgrade-radar check . --format sarif > stellar-upgrade-radar.sarif
+code=$?
+set -e
+[ "$code" -le 1 ] || { echo "incomplete/errored scan"; exit 2; }
 ```
 
-The file is a valid SARIF 2.1.0 document. Two distinct concerns are often
-conflated:
+Warning: `[ "$code" -le 1 ]` is **not** a findings gate — it deliberately
+treats clean (0) and findings (1) alike so the report can be saved. If
+findings must fail the job, branch on 0/1/2 explicitly as in the README.
+Exit 2 is always error/incomplete and must never be uploaded or treated as
+a clean run.
 
-1. **Producing SARIF** — done by this tool; validated against the SARIF 2.1.0
-   schema in tests.
+The file is SARIF-2.1.0-shaped output whose structure and invariants are
+asserted in tests; full conformance against the SARIF 2.1.0 meta-schema
+remains **not verified** (above), so a strict consumer may still reject it.
+Two distinct concerns are often conflated:
+
+1. **Producing SARIF-shaped output** — done by this tool; structure-tested,
+   not externally meta-schema validated.
 2. **Uploading SARIF to GitHub Code Scanning** — requires a GitHub Actions
    workflow with the `codeql-action/upload-sarif` action (or the
    `github/codeql-action/upload-sarif` step) and a token with

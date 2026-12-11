@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.2",
   "tool": {
     "name": "stellar-upgrade-radar",
     "version": "0.1.0"
@@ -8,19 +8,18 @@
     "path": "examples/not-ready",
     "protocol_version": 30,
     "protocol_name": "Bell",
-    "scanned_at_epoch": 1796272159
+    "scanned_at_epoch": 1797001865
   },
   "summary": {
-    "files_scanned": 5,
-    "files_with_findings": 4,
-    "findings": 7,
+    "files_scanned": 6,
+    "files_with_findings": 3,
+    "findings": 6,
     "by_severity": {
-      "high": 4,
+      "high": 3,
       "low": 2,
       "medium": 1
     },
     "by_rule": {
-      "SUR-1001": 1,
       "SUR-1002": 1,
       "SUR-1003": 2,
       "SUR-1004": 1,
@@ -77,7 +76,7 @@
         "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0084.md"
       ],
       "recommendation": "Store the underlying non-muxed contract address instead (decompose the muxed address into its base address and id, and use the base address as the key).",
-      "limitations": "Static evidence: the parameter type is explicitly `MuxedAddress`."
+      "limitations": "Static evidence: the parameter type is explicitly `MuxedAddress` in this function."
     },
     {
       "rule_id": "SUR-1003",
@@ -88,12 +87,12 @@
       "file": "src/ledger.rs",
       "line": 13,
       "snippet": "StellarValueType::StellarValueSigned => emit(),",
-      "explanation": "This match block enumerates StellarValue type arms without the CAP-88 millisecond variants (STELLAR_VALUE_SIGNED_MS / EMPTY_TX_SET_MS). XDR decoding fails on unknown union arms, so Protocol 30 ledgers may fail to decode here.",
+      "explanation": "This match block enumerates StellarValue type arms without STELLAR_VALUE_SIGNED_MS (3) and STELLAR_VALUE_EMPTY_TX_SET_MS (4). XDR decoding fails on unknown union arms, so Protocol 30 ledgers may fail to decode here.",
       "sources": [
         "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md",
         "https://stellar.org/blog/developers/bell-protocol-30-upgrade-guide"
       ],
-      "recommendation": "Update to the Protocol 30 XDR and handle the _MS arms as equivalents of the whole-second arms.",
+      "recommendation": "Update to the Protocol 30 XDR and handle both _MS arms as equivalents of the whole-second arms.",
       "limitations": "Detects named-arm enumeration within a brace-delimited block; see rule limitations."
     },
     {
@@ -105,12 +104,12 @@
       "file": "src/ledger.rs",
       "line": 14,
       "snippet": "StellarValueType::StellarValueEmptyTxSet => emit(),",
-      "explanation": "This match block enumerates StellarValue type arms without the CAP-88 millisecond variants (STELLAR_VALUE_SIGNED_MS / EMPTY_TX_SET_MS). XDR decoding fails on unknown union arms, so Protocol 30 ledgers may fail to decode here.",
+      "explanation": "This match block enumerates StellarValue type arms without STELLAR_VALUE_SIGNED_MS (3) and STELLAR_VALUE_EMPTY_TX_SET_MS (4). XDR decoding fails on unknown union arms, so Protocol 30 ledgers may fail to decode here.",
       "sources": [
         "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md",
         "https://stellar.org/blog/developers/bell-protocol-30-upgrade-guide"
       ],
-      "recommendation": "Update to the Protocol 30 XDR and handle the _MS arms as equivalents of the whole-second arms.",
+      "recommendation": "Update to the Protocol 30 XDR and handle both _MS arms as equivalents of the whole-second arms.",
       "limitations": "Detects named-arm enumeration within a brace-delimited block; see rule limitations."
     },
     {
@@ -129,24 +128,6 @@
       ],
       "recommendation": "Confirm the logic does not rely on a one-second-per-ledger increment. Where millisecond precision matters, read closeTimeMs; protocol time features keep whole-second semantics.",
       "limitations": "Manual review required; this rule flags candidates, not confirmed defects."
-    },
-    {
-      "rule_id": "SUR-1001",
-      "title": "Strkey allowlist omits W-address (CAP-84/SEP-23) variant",
-      "severity": "high",
-      "confidence": "high",
-      "kind": "static",
-      "file": "src/lib.rs",
-      "line": 8,
-      "column": 2,
-      "snippet": "['G', 'M', 'C', 'B', 'X', 'T'].contains(&c)",
-      "explanation": "This allowlist enumerates known strkey prefixes but omits the W (muxed contract address) variant. After Protocol 30, addresses beginning with W are valid destinations for Stellar Asset Contract transfers and will be rejected here.",
-      "sources": [
-        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0084.md",
-        "https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0023.md"
-      ],
-      "recommendation": "Add the W variant to the allowlist, or replace hand-rolled validation with a maintained strkey library that understands CAP-84.",
-      "limitations": "Only literal allowlists in address-related files; confirm custom decoders manually."
     }
   ],
   "rules": [
@@ -158,7 +139,7 @@
       "status": "implemented",
       "protocol": "30",
       "cap": "CAP-84",
-      "limitations": "Context is derived from code only (string/comment contents ignored) and requires strkey/muxed/Soroban-address evidence, an allowlist-named binding, or a strkey-char array used in a validation predicate (`.contains`/`.iter`/`.any`/`.position`); a bare `address`/`prefix` substring in an unrelated identifier is not context. Char/string allowlists must be an array literal or an allowlist-named binding — an arbitrary short string is not an allowlist. Version-byte arrays require a strkey/muxed term in the same declaration. Validation delegated to a strkey library is not flagged (correctly, but also not verified). Dynamically built allowlists and a strkey-char array with no validation use or allowlist name are out of scope."
+      "limitations": "Source code only (prose/Markdown/JSON/text and generated reports are never scanned); comments are blanked first. Context is per array unit plus the two preceding code lines, not file-global: a provable strkey/muxed/SCAddress term in code is required, with >=3 unique non-W prefixes; matching characters, a predicate, or a generic allowlist name alone is ambiguous and not flagged (absence of a finding there is not proof the input is clean). Multi-character tokens (asset codes such as XLM) and duplicate characters do not count; account/signer-named validation is excluded because W is never an account or signer. Regex, startsWith, length, database and routing validation, dynamically built allowlists, and library-delegated validation are out of scope."
     },
     {
       "id": "SUR-1002",
@@ -168,7 +149,7 @@
       "status": "implemented",
       "protocol": "30",
       "cap": "CAP-84, CAP-88",
-      "limitations": "Rust crate truth is verified against crates.io and the nearest Cargo.lock. Workspaces share one lockfile (field syntax `dep.workspace = true` is recognized). When a lockfile lists multiple versions of a crate, the first is used (order-dependent); confirm the actually-resolved version by manual review. Non-Rust ecosystems (JS/TS, Python, Go, Elixir) are checked from the manifest plus a lockfile (package-lock/yarn/pnpm, poetry/uv/Pipfile, mix.lock); a manifest range is never treated as the resolved version. JS and Go use verified Protocol 30 release thresholds (v16.4.0/v17.3.0 and v0.8.0); Python and Elixir have no verified Protocol 30 release, so they are manual-review. Go honours `replace` directives and treats pseudo-versions and `github.com/stellar/go` as manual-review; Python matches dependency names in context (project names are not flagged); JS resolves monorepo root lockfiles (bounded search) and reports manual-review on ambiguous lockfiles; Elixir git/path deps are unknown. Prerelease versions (e.g. `17.3.0-rc.1`, `v0.8.0-rc.1`) are never auto-Ready — they are reported as manual-review/unknown because prerelease readiness is not provable from the version. Findings report the SDK version, not application runtime or on-chain compatibility."
+      "limitations": "Rust manifests and Cargo.lock are parsed as TOML: every declaration (normal/dev/build/workspace/target, table/inline/renamed/workspace-field forms) is read. Lockfile resolution is per package from its dependency edges where the package is in the lockfile; a range/unresolvable declaration resolving to a mixture with an old copy is ambiguous manual review (never first-wins), a declaration at/above 30 is flagged stale only when every resolved copy is old, transitive-only old stellar-xdr is Low/manual-review, dev/build copies are Low/manual-review, a workspace-ancestor lockfile wins over a stale nested one, and lockfile search never leaves the scan root. Excluded workspace members and patch/replace sections are not modelled; Rust prereleases are thresholded on major only. JS/TS package.json (dependencies/devDependencies/optionalDependencies, npm aliases, obsolete soroban-client), deno.lock, Python, Go and Elixir are checked as documented in docs/RULES.md; package-lock.json is parsed as JSON while yarn/pnpm and Python/Elixir lockfiles are text scans. A manifest range is never treated as the resolved version (a JS/Go-style lower bound already on a verified line can still be Ready). JS is Ready only on 17.3+ within major 17: 16.4.0 throws on muxed contract addresses and predates, 16.4.1+/16.5+ and other majors are unverified manual review; Go is Ready only on 0.8+ within 0.x. Python and Elixir had no verified Protocol 30 release in the 2026-10 registry, so they are manual-review. Infrastructure pins (Core/Horizon/RPC/Galexie/CLI, Docker/apt/Terraform) are not scanned. Non-Rust prereleases are never auto-Ready. Findings report the SDK version, not application runtime or on-chain compatibility."
     },
     {
       "id": "SUR-1003",
@@ -178,7 +159,7 @@
       "status": "implemented",
       "protocol": "30",
       "cap": "CAP-88",
-      "limitations": "Detects named-arm and numeric-discriminant enumeration only, within match/switch blocks whose opening brace is on the keyword line. Arm identity is read from the arm pattern (left of `=>`, or a `case` label), so a stellar-value name inside a string literal or a trailing comment cannot change the verdict, and a non-StellarValue match is not flagged. Arms must place the arm name and `=>` on the same line (multiline arms are missed), and a numeric `case` arm sharing the `match`/`switch` keyword line is missed (named arms with `=>` on that line are detected). Brace counting does not strip string/char literals, so braces inside literals can mis-track nesting. Generated bindings, macro-driven or opaque library decoders, and arms whose `_MS` handling lives in a called helper are out of scope; confirm those by manual review."
+      "limitations": "Source code only; comments are blanked and arm identity is read from the pattern. Per brace-delimited match/switch block: both CAP-88 arms are required, named or numeric (3/4, only when the header/signature identifies a StellarValue). A non-panicking wildcard/default or numeric-only evidence is Low/manual-review, never High. Multiline arms, Python match, macro-driven or opaque library decoders, and _MS handling in a called helper are out of scope."
     },
     {
       "id": "SUR-1004",
@@ -188,7 +169,7 @@
       "status": "implemented",
       "protocol": "30",
       "cap": "CAP-88",
-      "limitations": "Heuristic. Flags candidate lines for human review only; a match is not evidence of a defect, and the absence of a match is not evidence of correctness."
+      "limitations": "Heuristic, source code only. Two shapes: an explicit one-second phrase next to a close-time reference, or two whole-second close-time identifiers compared on one code line (millisecond identifiers excluded). Multi-line expressions, aliases and values copied into generically named variables are missed. Flags candidate lines for human review only; a match is not evidence of a defect, and the absence of a match is not evidence of correctness."
     },
     {
       "id": "SUR-1005",
@@ -198,7 +179,7 @@
       "status": "implemented",
       "protocol": "30",
       "cap": "CAP-84",
-      "limitations": "Manual review only: whether a contract *should* accept a muxed contract address is a design decision this rule cannot make. Detects parameter type `Address` on functions inside a `#[contractimpl]` block whose closing brace is at the same or lower indent; macro-expanded signatures, type aliases, and generic address wrappers are out of scope. A finding does not mean the contract is broken — it means the entry point cannot receive a W address."
+      "limitations": "Manual review only: whether a contract *should* accept a muxed contract address is a design decision this rule cannot make. Rust only; comments/strings blanked. Only entry-point signatures directly inside a #[contractimpl] block (pub fn, or fn in a trait impl) are read, and only their parameter list: private functions, locals and return types never fire. Macro-expanded signatures, type aliases, qualified paths and generic wrappers are out of scope."
     },
     {
       "id": "SUR-1006",
@@ -208,7 +189,7 @@
       "status": "implemented",
       "protocol": "30",
       "cap": "CAP-84",
-      "limitations": "Same-line detection only: the key argument must be named directly in the storage call. A `MuxedAddress` reached through a helper, a cross-function/data-flow path, a nested tuple, a `Vec<MuxedAddress>`, or a dynamically chosen storage type is not detected. A plain `Address` key is reported only as manual review because static analysis cannot prove the runtime value carries a muxed id. Conversions to a non-muxed address before the call are not flagged."
+      "limitations": "Rust, same-line, bare-identifier keys only, scoped to the declaring function; comments blanked. A plain Address key is never flagged (CAP-84 rejects muxed contract addresses before they can become a plain Address). Multiline chains, DataKey::Balance(who), tuples/vectors, helpers, extend_ttl and cross-function flow are not detected."
     }
   ],
   "notices": [
