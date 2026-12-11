@@ -32,7 +32,7 @@ pub static SOURCES: &[Source] = &[
     Source {
         id: "soroban-sdk-v30",
         url: "https://crates.io/crates/soroban-sdk/30.0.0-rc.1",
-        claim: "soroban-sdk 30.0.0-rc.1 is the Protocol 30 Soroban SDK line (preceding stable line is 29.x).",
+        claim: "As recorded in 2026-10, soroban-sdk 30.0.0-rc.1 was the Protocol 30 Soroban SDK line (preceding stable line 29.x); this registry has not re-verified the current stable release, and SUR-1002 only thresholds on major 30.",
     },
     Source {
         id: "cap-87",
@@ -42,7 +42,7 @@ pub static SOURCES: &[Source] = &[
     Source {
         id: "js-sdk-protocol-30",
         url: "https://github.com/stellar/js-stellar-sdk/releases/tag/v17.3.0",
-        claim: "js-stellar-sdk v17.3.0 is titled 'Protocol 30': it adds CAP-84 muxed contract (W…) addresses and regenerates XDR with CAP-84/87/88 (StellarValueType adds stellarValueSignedMs / stellarValueEmptyTxSetMs). The v16.4.0 LTS release is also 'Protocol 30' (regenerated from stellar-xdr v30.0); v17.0.0 is 'Protocol 28'.",
+        claim: "js-stellar-sdk v17.3.0 is titled 'Protocol 30': it adds CAP-84 muxed contract (W…) addresses and regenerates XDR with CAP-84/87/88 (StellarValueType adds stellarValueSignedMs / stellarValueEmptyTxSetMs). The v16.4.0 LTS release is titled 'Protocol 30' but its own notes say Address, scValToNative and helpers throw on muxed contract addresses, so it is not treated as ready; v17.0.0 is 'Protocol 28'.",
     },
     Source {
         id: "go-sdk-protocol-30",
@@ -57,7 +57,7 @@ pub static SOURCES: &[Source] = &[
     Source {
         id: "elixir-sdk",
         url: "https://github.com/kommitters/stellar_sdk/releases",
-        claim: "kommitters/stellar_sdk latest release v0.23.0 (2026-06-03) has no Protocol 30 / CAP-84 / CAP-88 release note; readiness is unknown.",
+        claim: "As recorded in 2026-10, kommitters/stellar_sdk latest release v0.23.0 (2026-06-03) had no Protocol 30 / CAP-84 / CAP-88 release note; current status is not re-verified and readiness is unknown.",
     },
 ];
 

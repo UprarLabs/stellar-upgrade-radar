@@ -27,7 +27,7 @@ const ELIXIR_RELEASES: &str = "https://github.com/kommitters/stellar_sdk/release
 const UPGRADE_GUIDE: &str = "https://stellar.org/blog/developers/bell-protocol-30-upgrade-guide";
 
 /// Verified first Protocol 30 releases (official release notes).
-const JS_FIRST: &str = "v16.4.0 (LTS) or v17.3.0";
+const JS_FIRST: &str = "v17.3.0; 16.4.0 throws on muxed contract addresses";
 const GO_FIRST: &str = "v0.8.0";
 
 /// Readiness of a detected SDK version against verified Protocol 30 releases.
@@ -48,6 +48,7 @@ pub(crate) fn scan(ctx: &FileCtx) -> Vec<Finding> {
         .unwrap_or("");
     match name {
         "package.json" => js::scan(ctx),
+        "deno.lock" => js::scan_deno_lock(ctx),
         "pyproject.toml" | "requirements.txt" => python::scan(ctx),
         "go.mod" => go::scan(ctx),
         "mix.exs" => elixir::scan(ctx),
@@ -60,9 +61,121 @@ pub(crate) fn scan(ctx: &FileCtx) -> Vec<Finding> {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
+// --- Structured shape validation (subset shape, not full schema): a
+// malformed/wrong-shape companion errors the report, protects the
+// baseline, and is never trusted as resolution; readable manifest
+// detection continues.
+// Text-scan lockfiles (yarn/pnpm/poetry/uv/mix) have no parser here and
+// deliberately get no such claim.
+
+/// package.json: a JSON object whose dependency sections, when present,
+/// are objects. `{}` is valid; `[]`, scalars, and array sections are not.
+fn valid_package_json(v: &serde_json::Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+        ]
+        .iter()
+        .all(|k| o.get(*k).is_none_or(|s| s.is_object()))
+    })
+}
+
+/// package-lock.json: an object with a non-empty `packages` (v2/v3) or
+/// `dependencies` (v1) object whose entries are objects, with string
+/// `version`/`name` when present (v1 nested `dependencies` likewise).
+/// `{}`/`[]`/empty maps/wrong-typed entries are not trusted lockfiles.
+/// Subset shape only, not npm's full schema.
+fn valid_package_lock(text: &str) -> bool {
+    fn entries(v: &serde_json::Value, v1: bool) -> bool {
+        v.as_object().is_some_and(|m| {
+            m.values().all(|e| {
+                e.is_object()
+                    && e.get("version").is_none_or(|x| x.is_string())
+                    && e.get("name").is_none_or(|x| x.is_string())
+                    && e.get("dependencies").is_none_or(|d| {
+                        // v1 nests entry objects; v2/v3 lists range strings.
+                        if v1 {
+                            entries(d, true)
+                        } else {
+                            d.as_object()
+                                .is_some_and(|m| m.values().all(|x| x.is_string()))
+                        }
+                    })
+            })
+        })
+    }
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| {
+        v.as_object().is_some_and(|o| {
+            ["packages", "dependencies"].iter().any(|k| {
+                o.get(*k)
+                    .and_then(|x| x.as_object())
+                    .is_some_and(|m| !m.is_empty())
+            }) && o.get("packages").is_none_or(|x| entries(x, false))
+                && o.get("dependencies").is_none_or(|x| entries(x, true))
+        })
+    })
+}
+
+/// deno.lock: a non-empty object carrying at least one known section,
+/// each present section an object (`version` a string/number).
+fn valid_deno_lock(v: &serde_json::Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        !o.is_empty()
+            && ["version", "npm", "jsr", "remote", "workspace"]
+                .iter()
+                .any(|k| o.contains_key(*k))
+            && o.get("version")
+                .is_none_or(|x| x.is_string() || x.is_number())
+            && ["npm", "jsr", "remote", "workspace"]
+                .iter()
+                .all(|k| o.get(*k).is_none_or(|s| s.is_object()))
+    })
+}
+
+/// Pipfile.lock: an object with `_meta` and a `default`/`develop` object.
+fn valid_pipfile_lock(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| {
+        v.as_object().is_some_and(|o| {
+            o.get("_meta").is_some_and(|m| m.is_object())
+                && ["default", "develop"]
+                    .iter()
+                    .any(|k| o.get(*k).is_some_and(|s| s.is_object()))
+        })
+    })
+}
+
+/// A token on a non-comment line, with a non-name character (or edge) on
+/// both sides. Used only to detect "the SDK is mentioned but the finder
+/// could not understand the declaration" for text manifests.
+fn token_mentioned(content: &str, token: &str, comment: &str) -> bool {
+    content.lines().any(|line| {
+        let t = line.trim();
+        if t.starts_with(comment) {
+            return false;
+        }
+        let mut from = 0usize;
+        while let Some(pos) = t[from..].find(token) {
+            let p = from + pos;
+            let before = t[..p].chars().last();
+            let after = t[p + token.len()..].chars().next();
+            let name_char = |c: Option<char>| {
+                c.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            };
+            if !name_char(before) && !name_char(after) && after != Some('/') {
+                return true;
+            }
+            from = p + token.len();
+        }
+        false
+    })
+}
+
 fn sibling(ctx: &FileCtx, name: &str) -> Option<String> {
     let base = ctx.abs_path.as_ref()?.parent()?;
-    std::fs::read_to_string(base.join(name)).ok()
+    ctx.read_companion(&base.join(name))
 }
 
 /// Find a lockfile by walking up from the manifest directory, bounded to a
@@ -73,15 +186,17 @@ fn sibling(ctx: &FileCtx, name: &str) -> Option<String> {
 /// not found. The bound is deliberate and is documented in the JS findings'
 /// limitations text (see `js::LOCKFILE_SEARCH_BOUND`).
 fn nearest_file(ctx: &FileCtx, name: &str) -> Option<String> {
+    // Fail closed without a canonical scan root.
+    let scan_root = ctx.scan_root.as_deref()?;
     let base = ctx.abs_path.as_ref()?.parent()?;
     let mut dir = Some(base);
     let mut depth = 0usize;
     while let Some(d) = dir {
-        let p = d.join(name);
-        if p.is_file() {
-            if let Ok(s) = std::fs::read_to_string(&p) {
-                return Some(s);
-            }
+        if !d.starts_with(scan_root) {
+            break;
+        }
+        if let Some(s) = ctx.read_companion(&d.join(name)) {
+            return Some(s);
         }
         if d.join(".git").exists() {
             break;
@@ -250,25 +365,6 @@ fn version_in_line(line: &str) -> Option<String> {
     } else {
         Some(v)
     }
-}
-
-/// Extract a JSON string value for `"<key>"` anywhere in `content`
-/// (`"key": "value"`), used for nested package.json dependency objects.
-fn json_value_after(content: &str, key: &str) -> Option<String> {
-    let kq = format!("\"{key}\"");
-    for line in content.lines() {
-        let Some(kpos) = line.find(&kq) else { continue };
-        let after = &line[kpos + kq.len()..];
-        let Some(colon) = after.find(':') else {
-            continue;
-        };
-        if let Some(v) = quoted_after(after[colon + 1..].trim_start()) {
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
 }
 
 /// Result of resolving a dependency version from a lockfile.
@@ -441,105 +537,253 @@ mod js {
 
     const CURRENT: &str = "@stellar/stellar-sdk";
     const LEGACY: &str = "stellar-sdk";
+    const SOROBAN_CLIENT: &str = "soroban-client";
 
     /// Lockfile search bound, surfaced in JS findings so a report reader can
     /// tell why a deeply nested monorepo package was not resolved.
-    const LOCKFILE_SEARCH_BOUND: &str = "Lockfile search walks up at most 6 directories from the manifest and stops at a directory containing `.git`; a lockfile beyond that bound is not found.";
+    const LOCKFILE_SEARCH_BOUND: &str = "Lockfile search walks up at most 6 directories from the manifest, stops at a directory containing `.git`, and never leaves the scan root; a lockfile beyond that bound is not found.";
 
     pub(crate) fn scan(ctx: &FileCtx) -> Vec<Finding> {
+        // Real JSON, dependency sections only: a `bin` entry, script,
+        // description or comment-shaped text is not a dependency.
+        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&ctx.content) else {
+            // Unparseable JSON has no readable sections, but this is a
+            // reported error, never a silent skip.
+            ctx.mark_assessment_error("not valid JSON");
+            return Vec::new();
+        };
+        if !valid_package_json(&manifest) {
+            // Protection + error only: readable dependency sections are
+            // still scanned below (a wrong-shape sibling section must
+            // never hide a finding).
+            ctx.mark_assessment_error("package.json shape");
+        }
         let mut out = Vec::new();
-        for key in [CURRENT, LEGACY] {
-            let Some((line_no, declared)) = find_package_json_dep(&ctx.content, key) else {
+        for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+            let Some(map) = manifest.get(section).and_then(|v| v.as_object()) else {
                 continue;
             };
-            let raw = ctx.lines[line_no - 1].clone();
-            let lock = lockfile(ctx);
-            let mut ambiguous = false;
-            let resolved: Option<String> = match &lock {
-                Some(LockResult::One(v)) => Some(v.clone()),
-                Some(LockResult::Ambiguous) => {
-                    ambiguous = true;
-                    None
+            for (key, value) in map {
+                let declared_raw = value
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        value
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_default();
+                // npm alias: `"alias": "npm:@stellar/stellar-sdk@^17.3.0"`.
+                let (pkg, declared) = match parse_npm_alias(&declared_raw) {
+                    Some((p, v)) => (p, v),
+                    None => (key.clone(), declared_raw),
+                };
+                if ![CURRENT, LEGACY, SOROBAN_CLIENT].contains(&pkg.as_str()) {
+                    continue;
                 }
-                Some(LockResult::NotFound) | None => None,
-            };
-            let (mut verdict, mut ver, mut provenance) = verdict(&declared, &resolved, readiness);
-            if ambiguous {
-                verdict = Readiness::Unknown;
-                ver = declared.clone();
-                provenance = "lockfile lists multiple resolutions (ambiguous)";
+                let line_no = dep_line(ctx, section, key);
+                let raw = ctx.lines.get(line_no - 1).cloned().unwrap_or_default();
+                let limitations = format!(
+                    "SDK-version observation only; application-level compatibility is not asserted. {LOCKFILE_SEARCH_BOUND}"
+                );
+                if pkg == SOROBAN_CLIENT {
+                    out.push(finding(
+                        ctx,
+                        line_no,
+                        &raw,
+                        format!("`{key}` is the obsolete `soroban-client` package ({declared}), superseded by @stellar/stellar-sdk long before Protocol 30; it has no CAP-84/CAP-88 definitions."),
+                        "Replace soroban-client with @stellar/stellar-sdk 17.3.0+.".to_string(),
+                        Severity::Medium,
+                        Confidence::High,
+                        Kind::Static,
+                        &[JS_RELEASE, UPGRADE_GUIDE],
+                        &limitations,
+                    ));
+                    continue;
+                }
+                let mut ambiguous = false;
+                let resolved: Option<String> = match lockfile(ctx, &pkg) {
+                    Some(LockResult::One(v)) => Some(v),
+                    Some(LockResult::Ambiguous) => {
+                        ambiguous = true;
+                        None
+                    }
+                    _ => None,
+                };
+                let (mut verdict, mut ver, mut provenance) =
+                    verdict(&declared, &resolved, readiness);
+                if ambiguous {
+                    verdict = Readiness::Unknown;
+                    ver = declared.clone();
+                    provenance = "lockfile lists multiple resolutions (ambiguous)";
+                }
+                match verdict {
+                    Readiness::Ready => {}
+                    Readiness::Predates { first } => out.push(finding(
+                        ctx,
+                        line_no,
+                        &raw,
+                        format!("`{pkg}` is {ver} ({provenance}), not a verified Protocol 30 JavaScript SDK release ({first}). It may fail to decode Protocol 30 ledgers (CAP-88) and lacks complete CAP-84 W-address handling."),
+                        format!("Upgrade @stellar/stellar-sdk to {first} and handle W (muxed contract) addresses in your own address validation (see SUR-1001)."),
+                        Severity::Medium,
+                        Confidence::High,
+                        Kind::Static,
+                        &[JS_RELEASE, JS_LTS_RELEASE, UPGRADE_GUIDE],
+                        &limitations,
+                    )),
+                    Readiness::Unknown => out.push(unknown_finding(
+                        ctx,
+                        line_no,
+                        &raw,
+                        &pkg,
+                        &ver,
+                        provenance,
+                        Some(LOCKFILE_SEARCH_BOUND),
+                    )),
+                }
             }
-            let limitations = format!(
-                "SDK-version observation only; application-level compatibility is not asserted. {LOCKFILE_SEARCH_BOUND}"
-            );
-            match verdict {
+        }
+        out
+    }
+
+    /// `deno.lock` is itself the evidence (a Deno library may have no
+    /// package.json). Resolved `npm:` specifiers of the form
+    /// `@stellar/stellar-sdk@17.0.1` are read from the parsed JSON; range
+    /// specifiers (`@^17`) do not count as resolutions.
+    pub(crate) fn scan_deno_lock(ctx: &FileCtx) -> Vec<Finding> {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&ctx.content) else {
+            ctx.mark_assessment_error("not valid JSON");
+            return Vec::new();
+        };
+        if !valid_deno_lock(&v) {
+            // Protection + error only; readable specifiers still scanned.
+            ctx.mark_assessment_error("deno.lock shape");
+        }
+        let mut strings = Vec::new();
+        collect_strings(&v, &mut strings);
+        let mut versions: Vec<String> = Vec::new();
+        for s in &strings {
+            let mut from = 0;
+            while let Some(pos) = s[from..].find(&format!("{CURRENT}@")) {
+                let rest = &s[from + pos + CURRENT.len() + 1..];
+                let ver: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+                    .collect();
+                if ver.split('.').count() >= 3
+                    && ver.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && !versions.contains(&ver)
+                {
+                    versions.push(ver);
+                }
+                from += pos + CURRENT.len() + 1;
+            }
+        }
+        let mut out = Vec::new();
+        for ver in versions {
+            let line_no = ctx
+                .lines
+                .iter()
+                .position(|l| l.contains(&format!("{CURRENT}@{ver}")))
+                .map(|i| i + 1)
+                .unwrap_or(1);
+            let raw = ctx.lines.get(line_no - 1).cloned().unwrap_or_default();
+            match if is_prerelease(&ver) {
+                Readiness::Unknown
+            } else {
+                readiness(&ver)
+            } {
                 Readiness::Ready => {}
                 Readiness::Predates { first } => out.push(finding(
                     ctx,
                     line_no,
                     &raw,
-                    format!("`{key}` is {ver} ({provenance}), older than the first Protocol 30 JavaScript SDK release ({first}). An older SDK may fail to decode Protocol 30 ledgers (CAP-88) and lacks the CAP-84 W-address parser."),
-                    format!("Upgrade @stellar/stellar-sdk to {first} and handle W (muxed contract) addresses in your own address validation (see SUR-1001)."),
+                    format!("deno.lock resolves `{CURRENT}` to {ver}, not a verified Protocol 30 JavaScript SDK release ({first})."),
+                    format!("Upgrade @stellar/stellar-sdk to {first} and regenerate deno.lock."),
                     Severity::Medium,
                     Confidence::High,
                     Kind::Static,
-                    &[JS_RELEASE, JS_LTS_RELEASE, UPGRADE_GUIDE],
-                    &limitations,
+                    &[JS_RELEASE, UPGRADE_GUIDE],
+                    "SDK-version observation only, from deno.lock resolved specifiers.",
                 )),
                 Readiness::Unknown => out.push(unknown_finding(
                     ctx,
                     line_no,
                     &raw,
-                    key,
+                    CURRENT,
                     &ver,
-                    provenance,
-                    Some(LOCKFILE_SEARCH_BOUND),
+                    "resolved in deno.lock",
+                    None,
                 )),
             }
         }
         out
     }
 
-    fn find_package_json_dep(content: &str, key: &str) -> Option<(usize, String)> {
-        let kq = format!("\"{key}\"");
-        for (i, line) in content.lines().enumerate() {
-            let t = line.trim();
-            if t.starts_with("//") || t.starts_with('*') {
-                continue;
-            }
-            let Some(kpos) = t.find(&kq) else { continue };
-            let after = &t[kpos + kq.len()..];
-            let Some(colon) = after.find(':') else {
-                continue;
-            };
-            let value = after[colon + 1..].trim_start();
-            if value.starts_with('{') {
-                // Nested object (non-standard deps form): read its "version".
-                return json_value_after(&t[kpos..], "version").map(|v| (i + 1, v));
-            }
-            if let Some(v) = quoted_after(value) {
-                if !v.is_empty() {
-                    return Some((i + 1, v));
+    fn collect_strings(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| collect_strings(x, out)),
+            serde_json::Value::Object(m) => {
+                for (k, x) in m {
+                    out.push(k.clone());
+                    collect_strings(x, out);
                 }
             }
+            _ => {}
         }
-        None
     }
 
-    fn lockfile(ctx: &FileCtx) -> Option<LockResult> {
-        for name in ["package-lock.json", "yarn.lock", "pnpm-lock.yaml"] {
-            let Some(content) = nearest_file(ctx, name) else {
-                continue;
-            };
-            let markers: &[&str] = if name == "package-lock.json" {
-                &[
-                    "node_modules/@stellar/stellar-sdk",
-                    "\"@stellar/stellar-sdk\"",
-                ]
-            } else {
-                &["@stellar/stellar-sdk@"]
-            };
-            match resolve_lock(&content, markers) {
+    fn parse_npm_alias(value: &str) -> Option<(String, String)> {
+        let rest = value.strip_prefix("npm:")?;
+        match rest.rfind('@') {
+            Some(i) if i > 0 => Some((rest[..i].to_string(), rest[i + 1..].to_string())),
+            _ => Some((rest.to_string(), "*".to_string())),
+        }
+    }
+
+    fn dep_line(ctx: &FileCtx, section: &str, key: &str) -> usize {
+        let start = ctx
+            .lines
+            .iter()
+            .position(|l| l.contains(&format!("\"{section}\"")))
+            .unwrap_or(0);
+        ctx.lines
+            .iter()
+            .skip(start)
+            .position(|l| l.contains(&format!("\"{key}\"")))
+            .map(|i| start + i + 1)
+            .unwrap_or(1)
+    }
+
+    fn lockfile(ctx: &FileCtx, pkg: &str) -> Option<LockResult> {
+        // Consult all candidates first (baseline protection must see a
+        // refused later candidate); resolution priority is unchanged.
+        let package_lock = nearest_file(ctx, "package-lock.json");
+        let others: Vec<Option<String>> = ["yarn.lock", "pnpm-lock.yaml"]
+            .iter()
+            .map(|n| nearest_file(ctx, n))
+            .collect();
+        if package_lock
+            .as_deref()
+            .is_some_and(|c| !valid_package_lock(c))
+        {
+            ctx.mark_companion_error("consulted package-lock.json is malformed or wrong-shape (subset shape check) and was not trusted as resolution");
+        }
+        if ctx.companion_failed() {
+            // A refused/malformed consulted companion may have been the
+            // authoritative resolution: no stale fallback.
+            return None;
+        }
+        if let Some(content) = package_lock.as_deref().filter(|c| valid_package_lock(c)) {
+            match package_lock_versions(content, pkg) {
+                LockResult::NotFound => {}
+                other => return Some(other),
+            }
+        }
+        for content in others.iter().flatten() {
+            match resolve_lock(content, &[&format!("{pkg}@")]) {
                 LockResult::NotFound => continue,
                 other => return Some(other),
             }
@@ -547,10 +791,81 @@ mod js {
         None
     }
 
-    fn readiness(ver: &str) -> Readiness {
+    /// Parsed package-lock `packages`: entries installed as `pkg`, plus
+    /// alias installs whose entry `name` is `pkg`. Distinct versions only.
+    fn package_lock_versions(content: &str, pkg: &str) -> LockResult {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
+            return LockResult::NotFound;
+        };
+        let mut found: Vec<String> = Vec::new();
+        if let Some(map) = v.get("packages").and_then(|p| p.as_object()) {
+            for (path, entry) in map {
+                let installed = path
+                    .rsplit("node_modules/")
+                    .next()
+                    .is_some_and(|n| n == pkg && path.contains("node_modules/"));
+                let aliased = entry.get("name").and_then(|n| n.as_str()) == Some(pkg);
+                if installed || aliased {
+                    if let Some(ver) = entry.get("version").and_then(|x| x.as_str()) {
+                        if !found.iter().any(|f| f == ver) {
+                            found.push(ver.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        // v1: `dependencies` keyed by package, nesting shadowed copies.
+        fn walk(
+            map: &serde_json::Map<String, serde_json::Value>,
+            pkg: &str,
+            found: &mut Vec<String>,
+        ) {
+            for (name, entry) in map {
+                if name == pkg {
+                    if let Some(ver) = entry.get("version").and_then(|x| x.as_str()) {
+                        if !found.iter().any(|f| f == ver) {
+                            found.push(ver.to_string());
+                        }
+                    }
+                }
+                if let Some(nested) = entry.get("dependencies").and_then(|d| d.as_object()) {
+                    walk(nested, pkg, found);
+                }
+            }
+        }
+        if found.is_empty() {
+            if let Some(map) = v.get("dependencies").and_then(|d| d.as_object()) {
+                walk(map, pkg, &mut found);
+            }
+        }
+        match found.len() {
+            0 => LockResult::NotFound,
+            1 => LockResult::One(found.remove(0)),
+            _ => LockResult::Ambiguous,
+        }
+    }
+
+    pub(super) fn readiness(ver: &str) -> Readiness {
+        let patch: u32 = ver
+            .trim()
+            .trim_start_matches('v')
+            .split('.')
+            .nth(2)
+            .map(|p| {
+                p.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+            })
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(0);
         match parse_major_minor(ver) {
-            Some((16, m)) if m >= 4 => Readiness::Ready,
             Some((17, m)) if m >= 3 => Readiness::Ready,
+            // 16.4.0's own release notes say Address/scValToNative/helpers
+            // throw on muxed contract addresses: not ready. Later 16.4.x /
+            // 16.5+ was not verified in this audit, so it is manual review,
+            // never auto-Ready and never a proven defect.
+            Some((16, 4)) if patch > 0 => Readiness::Unknown,
+            Some((16, m)) if m > 4 => Readiness::Unknown,
             Some((16, _)) | Some((17, _)) => Readiness::Predates { first: JS_FIRST },
             Some((mj, _)) if mj < 16 => Readiness::Predates { first: JS_FIRST },
             _ => Readiness::Unknown,
@@ -573,7 +888,19 @@ mod python {
             .and_then(|s| s.to_str())
             .unwrap_or("");
         let requirements = name == "requirements.txt";
+        if !requirements && toml::from_str::<toml::Value>(&ctx.content).is_err() {
+            // Even when a dependency line is readable (detection continues).
+            ctx.mark_assessment_error("not valid TOML");
+        }
         let Some((line_no, declared)) = find_python_dep(&ctx.content, requirements) else {
+            // Narrow text-manifest contract: protect only when the SDK is
+            // actually in evidence but the finder could not understand the
+            // declaration (multiline array, underscore/case/egg forms), or
+            // pyproject.toml is not even valid TOML. A manifest with no
+            // stellar-sdk token protects nothing.
+            if python_ununderstood(&ctx.content, requirements) {
+                ctx.mark_baseline_protected();
+            }
             return Vec::new();
         };
         let raw = ctx.lines[line_no - 1].clone();
@@ -612,24 +939,73 @@ mod python {
                 None
             };
             let Some(rest) = rest else { continue };
+            // Name boundary: `stellar-sdk-extra` is a different package.
+            if rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                continue;
+            }
             return Some((i + 1, python_version_after(rest)));
         }
         None
     }
 
-    fn lockfile_version(ctx: &FileCtx) -> Option<String> {
-        for name in ["poetry.lock", "uv.lock"] {
-            if let Some(content) = sibling(ctx, name) {
-                if let Some(v) = lock_version(&content, KEY) {
-                    return Some(v);
+    fn python_ununderstood(content: &str, requirements: bool) -> bool {
+        if requirements {
+            let lower = content.to_lowercase();
+            return token_mentioned(&lower, KEY, "#")
+                || token_mentioned(&lower, "stellar_sdk", "#");
+        }
+        let Ok(v) = toml::from_str::<toml::Value>(content) else {
+            return true; // not valid TOML at all
+        };
+        fn walk(v: &toml::Value) -> bool {
+            match v {
+                toml::Value::Table(t) => t.iter().any(|(k, x)| {
+                    // A project *name* is not a dependency.
+                    k != "name" && (k == KEY || k == "stellar_sdk" || walk(x))
+                }),
+                toml::Value::Array(a) => a.iter().any(walk),
+                toml::Value::String(s) => {
+                    let s = s.trim().to_lowercase();
+                    [KEY, "stellar_sdk"].iter().any(|k| {
+                        s.strip_prefix(k).is_some_and(|rest| {
+                            rest.is_empty()
+                                || rest.starts_with(['<', '>', '=', '!', '~', '[', ' ', ';', '@'])
+                        })
+                    })
                 }
+                _ => false,
             }
         }
-        if let Some(content) = sibling(ctx, "Pipfile.lock") {
-            // Pipfile.lock nests the version under "version": "==x.y.z".
-            if let Some(v) = lock_version(&content, KEY) {
-                let v = v.trim_start_matches('=').to_string();
+        walk(&v)
+    }
+
+    fn lockfile_version(ctx: &FileCtx) -> Option<String> {
+        // All candidates consulted first; priority unchanged. Poetry/uv
+        // are text scans with no parser here, so only Pipfile.lock (JSON)
+        // has a malformed state.
+        let texts: Vec<Option<String>> = ["poetry.lock", "uv.lock"]
+            .iter()
+            .map(|n| sibling(ctx, n))
+            .collect();
+        let pipfile = sibling(ctx, "Pipfile.lock");
+        if pipfile.as_deref().is_some_and(|c| !valid_pipfile_lock(c)) {
+            ctx.mark_companion_error("consulted Pipfile.lock is malformed or wrong-shape (subset shape check) and was not trusted as resolution");
+        }
+        if ctx.companion_failed() {
+            return None;
+        }
+        for content in texts.iter().flatten() {
+            if let Some(v) = lock_version(content, KEY) {
                 return Some(v);
+            }
+        }
+        if let Some(content) = pipfile.as_deref().filter(|c| valid_pipfile_lock(c)) {
+            if let Some(v) = lock_version(content, KEY) {
+                return Some(v.trim_start_matches('=').to_string());
             }
         }
         None
@@ -651,6 +1027,15 @@ mod go {
 
     pub(crate) fn scan(ctx: &FileCtx) -> Vec<Finding> {
         let mut out = Vec::new();
+        // Module mentioned on a non-comment line but no version the finder
+        // understands (bare require, replace-only): protect, do not guess.
+        for module in [MODULE, MODULE_ALT] {
+            if find_go_dep(&ctx.content, module).is_none()
+                && token_mentioned(&ctx.content, module, "//")
+            {
+                ctx.mark_baseline_protected();
+            }
+        }
         if let Some((line_no, declared)) = find_go_dep(&ctx.content, MODULE) {
             let raw = ctx.lines[line_no - 1].clone();
             out.extend(go_finding(
@@ -744,9 +1129,22 @@ mod go {
     }
 
     fn find_go_dep(content: &str, module: &str) -> Option<(usize, String)> {
+        let mut in_skip_block = false;
         for (i, line) in content.lines().enumerate() {
             let t = line.trim();
-            if t.starts_with("//") {
+            // `exclude`/`replace` versions are not the required version
+            // (replace is handled separately by `go_replace`).
+            if in_skip_block {
+                if t.starts_with(')') {
+                    in_skip_block = false;
+                }
+                continue;
+            }
+            if t.starts_with("exclude (") || t.starts_with("replace (") {
+                in_skip_block = true;
+                continue;
+            }
+            if t.starts_with("//") || t.starts_with("exclude ") || t.starts_with("replace ") {
                 continue;
             }
             if let Some(v) = go_module_version(&format!("{t}\n"), module) {
@@ -827,6 +1225,9 @@ mod elixir {
 
     pub(crate) fn scan(ctx: &FileCtx) -> Vec<Finding> {
         let Some((line_no, declared)) = find_mix_dep(&ctx.content) else {
+            if token_mentioned(&ctx.content, &format!(":{APP}"), "#") {
+                ctx.mark_baseline_protected();
+            }
             return Vec::new();
         };
         let raw = ctx.lines[line_no - 1].clone();
@@ -920,7 +1321,7 @@ fn unknown_finding(
         format!("version {ver}")
     };
     let base_limitations =
-        "Manual review: no verified Protocol 30 minimum version is available for this ecosystem.";
+        "Manual review: no verified Protocol 30 verdict is available for this version or resolution.";
     let limitations = match extra_limitations {
         Some(extra) => format!("{base_limitations} {extra}"),
         None => base_limitations.to_string(),
@@ -930,7 +1331,7 @@ fn unknown_finding(
         line_no,
         raw,
         format!(
-            "`{key}` detected ({shown}, {provenance}), but no verified Protocol 30 (CAP-84/CAP-88) release threshold could be established for this ecosystem. Readiness cannot be asserted from the version alone; verify against the SDK's Protocol 30 support."
+            "`{key}` detected ({shown}, {provenance}), but no verified Protocol 30 (CAP-84/CAP-88) verdict could be established for this version or resolution. Readiness cannot be asserted from the version alone; verify against the SDK's Protocol 30 support."
         ),
         "Confirm the SDK's Protocol 30 (CAP-84 W addresses, CAP-88 ledger header) support against its release notes before relying on it.".to_string(),
         Severity::Low,
@@ -955,9 +1356,8 @@ mod tests {
     #[test]
     fn js_ready_versions_are_not_flagged() {
         for src in [
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"17.3.0\"\n",
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"^17.3.0\"\n",
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"16.4.1\"\n",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"17.3.0\"}}",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"^17.3.0\"}}",
         ] {
             assert!(js::scan(&ctx("package.json", src)).is_empty(), "src: {src}");
         }
@@ -967,7 +1367,7 @@ mod tests {
     fn js_old_version_is_medium_static() {
         let f = js::scan(&ctx(
             "package.json",
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"16.3.1\"\n",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"16.3.1\"}}",
         ));
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].severity, Severity::Medium);
@@ -980,7 +1380,7 @@ mod tests {
         // v17.0.0 is "Protocol 28", not Protocol 30.
         let f = js::scan(&ctx(
             "package.json",
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"17.0.0\"\n",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"17.0.0\"}}",
         ));
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].severity, Severity::Medium);
@@ -990,16 +1390,68 @@ mod tests {
     fn js_legacy_package_name_detected() {
         let f = js::scan(&ctx(
             "package.json",
-            "[dependencies]\n\"stellar-sdk\": \"15.0.0\"\n",
+            "{\"dependencies\":{\"stellar-sdk\":\"15.0.0\"}}",
         ));
         assert_eq!(f.len(), 1);
         assert!(f[0].explanation.contains("stellar-sdk"));
     }
 
     #[test]
-    fn js_comment_line_ignored() {
-        let src = "// \"@stellar/stellar-sdk\": \"16.0.0\"\n\"@stellar/stellar-sdk\": \"17.3.0\"\n";
+    fn js_non_dependency_mentions_ignored() {
+        // Real JSON, dependency sections only (pre-audit text scan flagged
+        // `bin` entries and any quoted mention).
+        let src = "{\"description\":\"@stellar/stellar-sdk 16.0.0\",\"bin\":{\"@stellar/stellar-sdk\":\"./cli.js\"},\"scripts\":{\"x\":\"stellar-sdk\"},\"dependencies\":{\"@stellar/stellar-sdk\":\"17.3.0\"}}";
         assert!(js::scan(&ctx("package.json", src)).is_empty());
+        let bin_only = "{\"name\":\"@stellar/stellar-sdk\",\"version\":\"17.5.0\",\"bin\":{\"@stellar/stellar-sdk\":\"./cli.js\"}}";
+        assert!(js::scan(&ctx("package.json", bin_only)).is_empty());
+    }
+
+    #[test]
+    fn js_16_4_0_is_not_ready_and_16_4_1_is_manual_review() {
+        let f = js::scan(&ctx(
+            "package.json",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"16.4.0\"}}",
+        ));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].severity, Severity::Medium);
+        assert_eq!(f[0].kind, Kind::Static);
+        let f = js::scan(&ctx(
+            "package.json",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"16.4.1\"}}",
+        ));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].kind, Kind::ManualReview);
+    }
+
+    #[test]
+    fn js_npm_aliases_are_resolved_to_the_real_package() {
+        let ready = "{\"dependencies\":{\"stellar-new\":\"npm:@stellar/stellar-sdk@17.3.0\"}}";
+        assert!(js::scan(&ctx("package.json", ready)).is_empty());
+        let old = "{\"dependencies\":{\"stellar-old\":\"npm:@stellar/stellar-sdk@16.3.1\"}}";
+        let f = js::scan(&ctx("package.json", old));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].severity, Severity::Medium);
+    }
+
+    #[test]
+    fn js_legacy_soroban_client_is_flagged() {
+        let f = js::scan(&ctx(
+            "package.json",
+            "{\"dependencies\":{\"soroban-client\":\"1.0.0-beta.2\"}}",
+        ));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].severity, Severity::Medium);
+        assert!(f[0].explanation.contains("obsolete"));
+    }
+
+    #[test]
+    fn deno_lock_resolved_sdk_is_flagged() {
+        let src = "{\"version\":\"3\",\"npm\":{\"specifiers\":{\"npm:@stellar/stellar-sdk@^17\":\"@stellar/stellar-sdk@17.0.1\"},\"packages\":{\"@stellar/stellar-sdk@17.0.1\":{}}}}";
+        let f = js::scan_deno_lock(&ctx("deno.lock", src));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].explanation.contains("17.0.1"));
+        let ready = "{\"npm\":{\"specifiers\":{\"npm:@stellar/stellar-sdk@^17\":\"@stellar/stellar-sdk@17.3.0\"}}}";
+        assert!(js::scan_deno_lock(&ctx("deno.lock", ready)).is_empty());
     }
 
     // ---- Python ----
@@ -1157,7 +1609,12 @@ mod tests {
 
     #[test]
     fn js_readiness_thresholds() {
-        assert_eq!(js_readiness("16.4.0"), Readiness::Ready);
+        // 16.4.0 throws on muxed contract addresses (its own release notes).
+        assert_eq!(
+            js_readiness("16.4.0"),
+            Readiness::Predates { first: JS_FIRST }
+        );
+        assert_eq!(js_readiness("16.4.1"), Readiness::Unknown);
         assert_eq!(
             js_readiness("16.3.1"),
             Readiness::Predates { first: JS_FIRST }
@@ -1292,7 +1749,7 @@ mod tests {
         // At the threshold: prerelease must be Unknown, not Ready.
         let at = js::scan(&ctx(
             "package.json",
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"17.3.0-rc.1\"\n",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"17.3.0-rc.1\"}}",
         ));
         assert_eq!(at.len(), 1, "prerelease must not be silently Ready: {at:?}");
         assert_eq!(at[0].kind, Kind::ManualReview);
@@ -1301,7 +1758,7 @@ mod tests {
         // Below the threshold: also Unknown (no inference from the number).
         let below = js::scan(&ctx(
             "package.json",
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"16.3.0-rc.1\"\n",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"16.3.0-rc.1\"}}",
         ));
         assert_eq!(below.len(), 1);
         assert_eq!(below[0].kind, Kind::ManualReview);
@@ -1314,7 +1771,7 @@ mod tests {
     fn js_prerelease_range_constraint_is_not_ready() {
         let f = js::scan(&ctx(
             "package.json",
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"^17.3.0-rc.1\"\n",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"^17.3.0-rc.1\"}}",
         ));
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].kind, Kind::ManualReview);
@@ -1325,17 +1782,12 @@ mod tests {
         // Stable behaviour must not change.
         assert!(js::scan(&ctx(
             "package.json",
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"17.3.0\"\n",
-        ))
-        .is_empty());
-        assert!(js::scan(&ctx(
-            "package.json",
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"16.4.1\"\n",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"17.3.0\"}}",
         ))
         .is_empty());
         let old = js::scan(&ctx(
             "package.json",
-            "[dependencies]\n\"@stellar/stellar-sdk\": \"16.3.1\"\n",
+            "{\"dependencies\":{\"@stellar/stellar-sdk\":\"16.3.1\"}}",
         ));
         assert_eq!(old.len(), 1);
         assert_eq!(old[0].severity, Severity::Medium);
@@ -1358,13 +1810,7 @@ mod tests {
     }
 
     fn js_readiness(ver: &str) -> Readiness {
-        match parse_major_minor(ver) {
-            Some((16, m)) if m >= 4 => Readiness::Ready,
-            Some((17, m)) if m >= 3 => Readiness::Ready,
-            Some((16, _)) | Some((17, _)) => Readiness::Predates { first: JS_FIRST },
-            Some((mj, _)) if mj < 16 => Readiness::Predates { first: JS_FIRST },
-            _ => Readiness::Unknown,
-        }
+        js::readiness(ver)
     }
 
     fn go_readiness(ver: &str) -> Readiness {
