@@ -1,5 +1,9 @@
-# Self-check: dogfood the reusable upgrade-radar Action (issue #15)
-# against this repo's own fixtures.
+# Self-check: dogfood the reusable upgrade-radar Action against this
+# repo's own fixtures. Contract: CLI 0 -> status clean, CLI 1 -> status
+# findings (the Action step succeeds; jobs assert the outputs), CLI 2 ->
+# the Action step fails. Exit 2 is never masked: the only
+# continue-on-error is the dedicated error job, which then asserts the
+# step really failed.
 name: Upgrade Radar (self-check)
 
 on:
@@ -8,39 +12,89 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  gate-passes-on-clean-project:
+  clean-project:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Scan the ready example (must pass)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Scan the ready example
+        id: scan
         uses: ./.github/actions/upgrade-radar
         with:
           path: examples/ready
+      - name: Assert clean
+        shell: bash
+        env:
+          STATUS: ${{ steps.scan.outputs.status }}
+          CODE: ${{ steps.scan.outputs.exit-code }}
+        run: |
+          test "$STATUS" = "clean"
+          test "$CODE" = "0"
 
-  gate-fails-on-findings:
+  findings-project:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Scan the not-ready example (must fail)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Scan the not-ready example
+        id: scan
+        uses: ./.github/actions/upgrade-radar
+        with:
+          path: examples/not-ready
+      # Findings are a valid result, not a step failure -- but this job
+      # is not blindly green: it fails unless findings were really
+      # reported with CLI exit code 1.
+      - name: Assert findings, not clean and not an errored scan
+        shell: bash
+        env:
+          STATUS: ${{ steps.scan.outputs.status }}
+          CODE: ${{ steps.scan.outputs.exit-code }}
+        run: |
+          test "$STATUS" = "findings"
+          test "$CODE" = "1"
+
+  errored-scan-fails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Malformed package-lock.json next to a manifest that consults it:
+      # CLI exit 2. continue-on-error exists only so the next step can
+      # assert the failure; without it this job would simply fail, which
+      # is also the consumer-visible behaviour.
+      - name: Scan the malformed-companion fixture (must fail)
         id: scan
         continue-on-error: true
         uses: ./.github/actions/upgrade-radar
         with:
-          path: examples/not-ready
-      - name: Assert the gate failed
-        if: steps.scan.outcome != 'failure'
+          path: .github/actions/upgrade-radar/fixtures/error
+      # Composite-Action outputs are not asserted here: GitHub does not
+      # reliably surface them from a failed composite step, and that
+      # hosted behaviour is unverified. The outcome is the gate.
+      - name: Assert the errored scan failed the step
         shell: bash
-        run: exit 1
+        env:
+          OUTCOME: ${{ steps.scan.outcome }}
+        run: test "$OUTCOME" = "failure"
 
   min-severity-filters-findings:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # tests/fixtures/storage_muxed_key triggers only SUR-1006 (medium),
-      # so min-severity high must pass.
-      - name: Scan a medium-only fixture at min-severity high (must pass)
+      # so min-severity high must report clean.
+      - name: Scan a medium-only fixture at min-severity high
+        id: scan
         uses: ./.github/actions/upgrade-radar
         with:
           path: tests/fixtures/storage_muxed_key
           min-severity: high
+      - name: Assert clean
+        shell: bash
+        env:
+          STATUS: ${{ steps.scan.outputs.status }}
+          CODE: ${{ steps.scan.outputs.exit-code }}
+        run: |
+          test "$STATUS" = "clean"
+          test "$CODE" = "0"

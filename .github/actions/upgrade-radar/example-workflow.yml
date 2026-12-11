@@ -8,13 +8,32 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   upgrade-radar:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Check Protocol 30 upgrade readiness
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check six Protocol 30 patterns
+        id: radar
         uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@main
         with:
           path: .
           min-severity: medium
+      # Findings (CLI 1) do not fail the Action step; an errored scan
+      # (CLI 2) already failed it. Gate explicitly on the outputs.
+      # No release tag contains this Action yet: @main above is a moving
+      # ref until an approved tag/commit pin exists.
+      - name: Gate on findings
+        shell: bash
+        env:
+          STATUS: ${{ steps.radar.outputs.status }}
+          CODE: ${{ steps.radar.outputs.exit-code }}
+        run: |
+          case "$STATUS" in
+            clean) test "$CODE" = "0" ;;
+            findings) test "$CODE" = "1"; echo "findings"; exit 1 ;;
+            *) echo "incomplete/errored scan"; exit 2 ;;
+          esac
