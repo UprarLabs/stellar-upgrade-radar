@@ -44,9 +44,11 @@ fn rule_counts() -> BTreeMap<String, usize> {
 #[test]
 fn sur_1001_flags_unsafe_and_spares_safe_w_address_fixture() {
     let files = files_for("SUR-1001");
+    // w_address_unsafe.rs is `valid_prefix` with no Stellar context in
+    // code: ambiguous, and formerly a High false positive.
     assert!(
-        files.iter().any(|f| f.ends_with("w_address_unsafe.rs")),
-        "expected SUR-1001 on w_address_unsafe.rs, got {files:?}"
+        !files.iter().any(|f| f.ends_with("w_address_unsafe.rs")),
+        "ambiguous allowlist must not be High, got {files:?}"
     );
     assert!(
         files.iter().any(|f| f.ends_with("w_address_packed.rs")),
@@ -489,13 +491,10 @@ fn sur_1006_flags_muxed_address_storage_keys() {
         "the finding must cite the CAP-84 source"
     );
 
-    // Plain Address key -> Low/ManualReview, never a static defect.
-    let plain = f
-        .iter()
-        .find(|x| x.file.contains("storage_address_key"))
-        .expect("plain address key finding");
-    assert_eq!(plain.severity, Severity::Low);
-    assert_eq!(plain.kind, Kind::ManualReview);
+    // Plain Address key -> no finding: CAP-84 rejects a muxed contract
+    // address before it can become a plain Address (pre-audit Low branch
+    // contradicted SUR-1005).
+    assert!(!has("storage_address_key"), "plain Address key: {files:?}");
 
     // Converted and non-address keys must not be flagged.
     for safe in ["storage_converted_key", "storage_non_address_key"] {
@@ -856,28 +855,17 @@ fn empty_and_whitespace_files_produce_no_findings() {
 }
 
 #[test]
-fn non_source_file_yields_only_manual_review_candidates() {
-    // A prose file that mentions timing/address words must not produce a
-    // confident static verdict; at most a Low/ManualReview candidate. This
-    // pins the rule that ambiguous input is a manual-review candidate, never an
-    // over-confident static finding.
+fn non_source_file_yields_no_code_findings() {
+    // Prose is never code evidence. The pre-audit test expected
+    // a Low/manual-review candidate from a .txt file; the audit showed the
+    // same missing file gate produced High findings on Markdown and on the
+    // tool's own generated reports.
     let report = analyze(&fixtures_root().join("unrelated"), Severity::Info);
     assert!(
-        !report.findings.is_empty(),
-        "the prose mentions a timing assumption, so a candidate is expected"
+        report.findings.is_empty(),
+        "prose must not produce findings: {:?}",
+        report.findings
     );
-    for f in &report.findings {
-        assert_eq!(
-            f.severity,
-            Severity::Low,
-            "no confident verdict on prose: {f:?}"
-        );
-        assert_eq!(
-            f.kind,
-            Kind::ManualReview,
-            "prose must be a manual-review candidate: {f:?}"
-        );
-    }
 }
 
 #[test]
@@ -1240,7 +1228,7 @@ fn cli_sarif_uri_is_percent_encoded() {
     assert_eq!(unicode, "unicode_column/src_%C3%A9moji.rs");
     // Ordinary paths are unchanged.
     assert!(
-        uris.iter().any(|u| u == "w_address_unsafe.rs"),
+        uris.iter().any(|u| u == "w_address_packed.rs"),
         "plain paths must be unmodified: {uris:?}"
     );
 }
@@ -1299,14 +1287,14 @@ fn cli_sarif_unicode_column_is_codepoint_based() {
 fn single_file_scan_reports_findings_and_counts_one_file() {
     // Regression (#4): a file root must scan that file, not silently return
     // an empty report.
-    let file = fixtures_root().join("w_address_unsafe.rs");
+    let file = fixtures_root().join("w_address_packed.rs");
     let report = analyze(&file, Severity::Info);
     assert_eq!(report.summary.files_scanned, 1);
     assert!(
         report
             .findings
             .iter()
-            .any(|f| f.rule_id == "SUR-1001" && f.file == "w_address_unsafe.rs"),
+            .any(|f| f.rule_id == "SUR-1001" && f.file == "w_address_packed.rs"),
         "single-file scan must report the file's findings: {:?}",
         report.findings
     );
@@ -1315,7 +1303,7 @@ fn single_file_scan_reports_findings_and_counts_one_file() {
     let all = findings();
     let dir_count = all
         .iter()
-        .filter(|f| f.file == "w_address_unsafe.rs")
+        .filter(|f| f.file == "w_address_packed.rs")
         .count();
     assert_eq!(report.findings.len(), dir_count);
     assert!(dir_count > 0, "the fixture must produce findings");
@@ -1331,7 +1319,7 @@ fn single_clean_file_scan_reports_no_findings() {
 
 #[test]
 fn cli_single_file_scan_exits_1_with_findings() {
-    let file = fixtures_root().join("w_address_unsafe.rs");
+    let file = fixtures_root().join("w_address_packed.rs");
     let out = Command::new(bin())
         .args(["check", file.to_str().unwrap(), "--format", "json"])
         .output()
@@ -1404,7 +1392,7 @@ fn cli_json_and_text_outputs_are_unchanged_by_sarif_work() {
         files.iter().any(|f| f.ends_with("src with spaces.rs")),
         "JSON must keep the raw path: {files:?}"
     );
-    assert!(files.contains(&"w_address_unsafe.rs"));
+    assert!(files.contains(&"w_address_packed.rs"));
     assert_eq!(v["schema_version"], "1.2");
 }
 
@@ -1419,7 +1407,7 @@ fn sur16_project(name: &str) -> PathBuf {
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(
         dir.join("src/main.rs"),
-        "fn valid_prefix(c: char) -> bool {\n    ['G', 'M', 'C', 'B', 'X', 'T'].contains(&c)\n}\n",
+        "fn valid_strkey_prefix(c: char) -> bool {\n    ['G', 'M', 'C', 'B', 'X', 'T'].contains(&c)\n}\n",
     )
     .unwrap();
     dir
@@ -1570,7 +1558,7 @@ fn cli_baseline_write_then_clean_and_new_finding_fails() {
     // A new finding in a different file (different snippet/line) is new.
     fs::write(
         dir.join("src/extra.rs"),
-        "fn other(c: char) -> bool {\n    ['G', 'M', 'C', 'X'].contains(&c)\n}\n",
+        "fn other_strkey(c: char) -> bool {\n    ['G', 'M', 'C', 'X'].contains(&c)\n}\n",
     )
     .unwrap();
     let (code, v, _) = run_cli_json(&["check", root, "--format", "json"]);

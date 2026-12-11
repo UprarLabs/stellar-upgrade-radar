@@ -673,6 +673,44 @@ pub(crate) fn strip_comments(s: &str, hash: bool, rust: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Replace string/char literal contents with spaces (quotes kept), so words
+/// or braces inside literals do not create context or nesting.
+pub(crate) fn blank_strings(s: &str, rust: bool) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut lit: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match lit {
+            None => {
+                if c == b'"' || c == b'`' || (c == b'\'' && (!rust || opens_char_literal(b, i))) {
+                    lit = Some(c);
+                }
+                out.push(c);
+                i += 1;
+            }
+            Some(quote) => {
+                if c == b'\\' && i + 1 < b.len() {
+                    out.extend_from_slice(b"  ");
+                    i += 2;
+                } else if c == quote {
+                    lit = None;
+                    out.push(c);
+                    i += 1;
+                } else {
+                    out.push(if c == b'\n' { b'\n' } else { b' ' });
+                    if c == b'\n' && quote != b'`' {
+                        lit = None;
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn is_skipped_dir(name: &str) -> bool {
     matches!(
         name,

@@ -35,10 +35,14 @@ impl Rule for TimestampRule {
         "CAP-88"
     }
     fn limitations(&self) -> Option<&'static str> {
-        Some("Heuristic. Flags candidate lines for human review only; a match is not evidence of a defect, and the absence of a match is not evidence of correctness.")
+        Some("Heuristic, source code only. Two shapes: an explicit one-second phrase next to a close-time reference, or two whole-second close-time identifiers compared on one code line (millisecond identifiers excluded). Multi-line expressions, aliases and values copied into generically named variables are missed. Flags candidate lines for human review only; a match is not evidence of a defect, and the absence of a match is not evidence of correctness.")
     }
 
     fn scan(&self, ctx: &FileCtx) -> Vec<Finding> {
+        if !ctx.is_code() {
+            return Vec::new();
+        }
+        let code = ctx.code_lines();
         let mut out = Vec::new();
         for (i, line) in ctx.lines.iter().enumerate() {
             let lower = line.to_lowercase();
@@ -53,7 +57,15 @@ impl Rule for TimestampRule {
                 || lower.contains("1 second later")
                 || lower.contains(">= 1 second")
                 || lower.contains("more than one second");
-            if time_ref && second_assumption {
+            // Semantic candidate, read from comment-blanked code: two
+            // whole-second close-time values compared with each other
+            // (`closeTime <= prevCloseTime`, `cur - prev >= 1`). This is
+            // exactly the shape that breaks when consecutive ledgers share
+            // a whole second, but it is still only a candidate.
+            let semantic = code.get(i).is_some_and(|l| {
+                whole_second_comparison(&crate::scan::blank_strings(l, ctx.is_rust()))
+            });
+            if (time_ref && second_assumption) || semantic {
                 out.push(
                     Finding::new(self.id(), self.title(), self.severity(), Confidence::Low, Kind::ManualReview, &ctx.rel_path)
                         .location(i + 1, None, Some(line))
@@ -69,6 +81,30 @@ impl Rule for TimestampRule {
         }
         out
     }
+}
+
+/// True when a code line compares two whole-second ledger close-time
+/// identifiers. Millisecond identifiers (`closeTimeMs`, `close_time_ms`)
+/// never count, and one close time against a deadline is not a
+/// consecutive-ledger assumption.
+fn whole_second_comparison(line: &str) -> bool {
+    let close_times = line
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|tok| {
+            let n = tok.to_lowercase().replace('_', "");
+            (n.contains("closetime") || n.contains("ledgertimestamp"))
+                && !n.contains("closetimems")
+                && !n.contains("ledgertimestampms")
+                && !n.ends_with("ms")
+        })
+        .count();
+    if close_times < 2 {
+        return false;
+    }
+    let ops = line.replace("=>", " ").replace("->", " ");
+    ["<=", ">=", "==", "!=", "<", ">"]
+        .iter()
+        .any(|op| ops.contains(op))
 }
 
 #[cfg(test)]
@@ -99,5 +135,37 @@ mod tests {
         let src = "let timeout = Duration::from_secs(30);";
         let ctx = FileCtx::from_source("x.rs", src);
         assert!(TimestampRule.scan(&ctx).is_empty());
+    }
+
+    #[test]
+    fn semantic_whole_second_comparison_is_low_manual_review() {
+        for src in [
+            "if (closeTime <= prevCloseTime) throw new Error('stale');\n",
+            "if ledger.close_time == last_close_time { return; }\n",
+            "let advanced = cur_close_time - prev_close_time >= 1;\n",
+        ] {
+            let f = TimestampRule.scan(&FileCtx::from_source("x.ts", src));
+            assert_eq!(f.len(), 1, "{src}: {f:?}");
+            assert_eq!(f[0].severity, Severity::Low);
+            assert_eq!(f[0].kind, Kind::ManualReview);
+        }
+    }
+
+    #[test]
+    fn semantic_negatives_do_not_fire() {
+        for (file, src) in [
+            ("x.ts", "if (closeTimeMs <= prevCloseTimeMs) throw 1;\n"),
+            ("x.ts", "if (closeTime < deadline) ok();\n"),
+            ("x.ts", "const closeTime = prevCloseTime;\n"),
+            ("x.rs", "// if closeTime <= prevCloseTime { }\nlet x = 1;\n"),
+            ("x.md", "if (closeTime <= prevCloseTime) throw 1;\n"),
+        ] {
+            assert!(
+                TimestampRule
+                    .scan(&FileCtx::from_source(file, src))
+                    .is_empty(),
+                "{file} {src}"
+            );
+        }
     }
 }
