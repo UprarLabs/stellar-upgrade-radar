@@ -123,3 +123,30 @@ array (schema version 1.1; see `docs/REPORT-SCHEMA.md` and
 - Per-finding inline suppressions in source comments (config file only).
 - Changing rule semantics: suppression and baselining hide findings, they
   never change what a rule detects.
+
+## CLI contract (current; supersedes older schema/exit wording above)
+
+Exit codes, identical for text/JSON/SARIF: `0` complete scan without
+findings (an empty/generic-only root can still exit 0 — not proof of a
+non-empty scan), `1` complete scan with findings, `2` bad input or an
+incomplete/errored scan. **2 beats 1.** JSON stays schema 1.2 with no
+`errors` field: typed errors appear as `ERROR:` notices, and SARIF
+`executionSuccessful` is `false` when errors exist. Config failures are
+pre-report (stderr + exit 2, no report).
+
+`--baseline-write` requires a complete directory scan of the same root
+snapshot: single-file, incomplete, root-changed, and no-source-scope
+refreshes are refused with the existing baseline preserved byte-identical.
+An errored scan or a protected manifest (malformed/refused companion,
+malformed manifest, or an ununderstood SDK token) also refuses the refresh
+before any write, so the existing baseline stays byte-identical, and the run
+exits 2. Skipped-file warnings without errors still merge, preserving those
+files' old entries. Only `NotFound` is an absent companion.
+
+Public API changes since 0.1.0 (breaking for struct literals/callers;
+use `Report::new`, `..Default::default()`): `Report.skipped` and typed
+in-memory `Report.errors` (not serialized), `Report::push_error`,
+`SkippedFile`; `ScanOptions.root_kind`/`root_snapshot` and a hidden test
+hook; `RootKind`/`RootSnapshot`/`ScanMetadata`/`analyze_with_metadata`;
+`scan::context_for_single` returns `Result<FileCtx, SkippedFile>`;
+`FileCtx` is not `Sync`. No version bump has been made yet.

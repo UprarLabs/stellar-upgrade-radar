@@ -83,6 +83,7 @@ fn root_replaced_before_collection_is_never_scanned_and_refresh_refused() {
 fn root_replaced_after_collection_discards_mixed_results() {
     let dir = project("after");
     write(&dir, "a.rs", "fn ok() {}\n");
+    let (_, bytes) = old_baseline(&dir);
     let snap = RootSnapshot::capture(&dir);
     let moved = dir.with_extension("moved");
     let _ = fs::remove_dir_all(&moved);
@@ -102,6 +103,31 @@ fn root_replaced_after_collection_discards_mixed_results() {
     assert!(report.findings.is_empty());
     assert!(report.errors.iter().any(|e| e.contains("discarded")));
     assert!(report.skipped.iter().any(|s| s.file == "."));
+    assert!(report
+        .notices
+        .iter()
+        .any(|n| n.starts_with("ERROR:") && n.contains("discarded")));
+    // The refresh gate the CLI applies: snapshot verification and the
+    // merged refresh both refuse, the original baseline (moved with the
+    // root) is byte-identical, and none is created in the replacement.
+    // The binary exposes no mid-scan seam, so CLI exit 2 for this exact
+    // timing remains NOT TESTED; residual TOCTOU/swap-back remains.
+    assert!(snap.verify_directory_unchanged(&dir).is_err());
+    let old = Baseline::load(&moved.join(".upgrade-radar.baseline.json")).unwrap();
+    assert!(Baseline::merged_refresh(
+        old.as_ref(),
+        &report.findings,
+        &report.skipped,
+        meta.source_files_scanned,
+        &meta.protected_files,
+        meta.scope_incomplete,
+    )
+    .is_err());
+    assert_eq!(
+        fs::read(moved.join(".upgrade-radar.baseline.json")).unwrap(),
+        bytes
+    );
+    assert!(!dir.join(".upgrade-radar.baseline.json").exists());
     let _ = fs::remove_dir_all(&moved);
 }
 
