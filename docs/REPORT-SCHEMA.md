@@ -6,9 +6,32 @@ is versioned by its `schema_version` field. The committed schema lives at
 `src/report.rs` emits for the current version. Consumers should gate on
 `schema_version` and refuse (or warn on) versions they do not understand.
 
-Current version: **`1.1`** (1.1 added the optional `suppressed` array for
-config/baseline-hidden findings — an additive, non-breaking change; see
-#16).
+Current version: **`1.2`**. 1.1 added the optional `suppressed` array for
+config/baseline-hidden findings (#16); 1.2 added the optional `skipped`
+array (`{file, reason}`, reason `binary` / `non-utf8` / `unreadable` /
+`symlink`, omitted when empty) — both additive, non-breaking changes.
+1.2 also corrected the schema description of `findings[].column` (a 1-based
+byte offset within the trimmed snippet line, not Unicode code points); the
+emitted value itself did not change.
+
+## Errors in 1.2 (typed in memory, `ERROR:` notices on the wire)
+
+Schema 1.2 has no error field and forbids extra properties
+(`additionalProperties: false`). The report model therefore keeps errors in
+a typed in-memory field (`Report.errors`, never serialized) and mirrors each
+one into `notices` as a string beginning exactly `ERROR:`; identical errors
+are recorded once. A report carrying an `ERROR:` notice is incomplete or
+unsuppressed — an empty `findings` list beside it is **not** a clean result,
+and structural schema validity alone never proves a scan succeeded. In SARIF
+the same state is standard invocation data, not ad-hoc properties:
+`runs[0].invocations[0].executionSuccessful` is `false` whenever the report
+carries an error, with one `level: "error"` tool-execution notification per
+error and one `level: "warning"` notification per `skipped` entry.
+
+This section documents the report contract only. Which scan and CLI
+conditions populate `errors`/`skipped`, and the exit code they drive, are
+wired up by the scanner and CLI slices that follow this one in the stack;
+this slice does not by itself change what a real scan records.
 
 ## What `schema_version` means
 
@@ -54,7 +77,7 @@ caught the difference.
 
 1. Update `src/report.rs` and `docs/report.schema.json` together.
 2. Bump `schema_version` in `Report::new` (and the `const` in the schema)
-   per the rules above; update the `report_schema_is_1_0` unit test.
+   per the rules above; update the `report_schema_is_1_2` unit test.
 3. Update the README example and this document if the shape changed.
 4. `cargo test --all-targets` must pass — the schema-validation test
    generates a fresh report and validates it, and the negative test proves
