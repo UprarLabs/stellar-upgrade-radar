@@ -147,32 +147,6 @@ fn valid_pipfile_lock(text: &str) -> bool {
     })
 }
 
-/// A token on a non-comment line, with a non-name character (or edge) on
-/// both sides. Used only to detect "the SDK is mentioned but the finder
-/// could not understand the declaration" for text manifests.
-fn token_mentioned(content: &str, token: &str, comment: &str) -> bool {
-    content.lines().any(|line| {
-        let t = line.trim();
-        if t.starts_with(comment) {
-            return false;
-        }
-        let mut from = 0usize;
-        while let Some(pos) = t[from..].find(token) {
-            let p = from + pos;
-            let before = t[..p].chars().last();
-            let after = t[p + token.len()..].chars().next();
-            let name_char = |c: Option<char>| {
-                c.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            };
-            if !name_char(before) && !name_char(after) && after != Some('/') {
-                return true;
-            }
-            from = p + token.len();
-        }
-        false
-    })
-}
-
 fn sibling(ctx: &FileCtx, name: &str) -> Option<String> {
     let base = ctx.abs_path.as_ref()?.parent()?;
     ctx.read_companion(&base.join(name))
@@ -232,69 +206,6 @@ fn is_exact_pin(req: &str) -> bool {
         .chars()
         .next()
         .is_some_and(|c| c.is_ascii_digit())
-}
-
-/// The lowest version a constraint can resolve to (`^17.3.0`, `~> 0.23`,
-/// `>=16.0.0`, `0.8.0` -> the version; `*` / `<17` -> `None`).
-fn lower_bound(req: &str) -> Option<String> {
-    let r = req
-        .trim()
-        .trim_start_matches(['^', '~', '>', '=', ' ', '\'', '"'])
-        .trim_start_matches('v');
-    let v: String = r
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if v.is_empty() {
-        None
-    } else {
-        Some(v)
-    }
-}
-
-/// Resolve a readiness verdict, preferring a lockfile resolution; a manifest
-/// constraint is only trusted when it *guarantees* an outcome (exact pin, or a
-/// lower bound that already satisfies the threshold). Ranges are never assumed
-/// to resolve to the version they are written with.
-fn verdict(
-    declared: &str,
-    resolved: &Option<String>,
-    readiness: impl Fn(&str) -> Readiness,
-) -> (Readiness, String, &'static str) {
-    if let Some(v) = resolved {
-        let r = if is_prerelease(v) {
-            Readiness::Unknown
-        } else {
-            readiness(v)
-        };
-        return (r, v.clone(), "resolved in the lockfile");
-    }
-    if is_exact_pin(declared) {
-        let r = if is_prerelease(declared) {
-            Readiness::Unknown
-        } else {
-            readiness(declared)
-        };
-        return (
-            r,
-            declared.to_string(),
-            "declared in the manifest (no lockfile found)",
-        );
-    }
-    if let Some(lb) = lower_bound(declared) {
-        if matches!(readiness(&lb), Readiness::Ready) && !is_prerelease(declared) {
-            return (
-                Readiness::Ready,
-                lb,
-                "declared constraint lower bound (no lockfile found)",
-            );
-        }
-    }
-    (
-        Readiness::Unknown,
-        declared.to_string(),
-        "declared constraint (no lockfile; the resolved version is not provable)",
-    )
 }
 
 fn quoted_after(s: &str) -> Option<String> {
@@ -456,34 +367,6 @@ fn lock_version(content: &str, marker: &str) -> Option<String> {
     None
 }
 
-/// A `go.mod`/`go.sum` style module reference: the module token followed by a
-/// `vX.Y.Z` version, anywhere on the line (`require mod vX.Y.Z`, `\tmod vX.Y.Z
-/// // indirect`, or a bare `mod vX.Y.Z`).
-fn go_module_version(content: &str, module: &str) -> Option<String> {
-    for line in content.lines() {
-        let t = line.trim();
-        if t.starts_with("//") {
-            continue;
-        }
-        let mut from = 0usize;
-        while let Some(pos) = t[from..].find(module) {
-            let p = from + pos;
-            let after = &t[p + module.len()..];
-            // Require a path boundary so `github.com/stellar/go` does not match
-            // `github.com/stellar/go-stellar-sdk`.
-            let boundary = after.is_empty() || after.starts_with(char::is_whitespace);
-            if boundary {
-                let tok = after.split_whitespace().next().unwrap_or("");
-                if tok.starts_with('v') {
-                    return Some(tok.to_string());
-                }
-            }
-            from = p + module.len();
-        }
-    }
-    None
-}
-
 #[allow(clippy::too_many_arguments)]
 fn finding(
     ctx: &FileCtx,
@@ -611,8 +494,60 @@ mod js {
                     }
                     _ => None,
                 };
-                let (mut verdict, mut ver, mut provenance) =
-                    verdict(&declared, &resolved, readiness);
+                // A lockfile resolution is preferred; otherwise the whole
+                // declared constraint is evaluated (every `||` alternative).
+                // An unsupported/invalid form is an explicit error, never a
+                // silent Ready.
+                let (mut verdict, mut ver, mut provenance) = match &resolved {
+                    Some(v) => match evaluate(v) {
+                        Declared::Exact { prerelease, .. } => (
+                            if prerelease {
+                                Readiness::Unknown
+                            } else {
+                                readiness(v)
+                            },
+                            v.clone(),
+                            "resolved in the lockfile",
+                        ),
+                        _ => {
+                            ctx.mark_unsupported_error(&format!(
+                                "lockfile resolution `{v}` for `{pkg}` is not a valid exact version"
+                            ));
+                            continue;
+                        }
+                    },
+                    None => match evaluate(&declared) {
+                        Declared::Exact { ver, prerelease } => (
+                            if prerelease {
+                                Readiness::Unknown
+                            } else {
+                                readiness(&ver)
+                            },
+                            declared.clone(),
+                            "declared in the manifest (no lockfile found)",
+                        ),
+                        Declared::Range {
+                            guaranteed_ready: true,
+                        } => (
+                            Readiness::Ready,
+                            declared.clone(),
+                            "declared constraint (every alternative admits only the verified line; no lockfile found)",
+                        ),
+                        Declared::Range {
+                            guaranteed_ready: false,
+                        } => (
+                            Readiness::Unknown,
+                            declared.clone(),
+                            "declared constraint (no lockfile; it admits versions outside the verified line, so the resolved version is not provable)",
+                        ),
+                        Declared::Unsupported => {
+                            ctx.mark_unsupported_error(&format!(
+                                "unsupported, invalid, or unsatisfiable `{pkg}` constraint `{declared}`"
+                            ));
+                            continue;
+                        }
+                    },
+                };
                 if ambiguous {
                     verdict = Readiness::Unknown;
                     ver = declared.clone();
@@ -845,6 +780,248 @@ mod js {
         }
     }
 
+    /// Outcome of evaluating a declared npm constraint in full.
+    enum Declared {
+        Exact {
+            ver: String,
+            prerelease: bool,
+        },
+        /// A range we could model; `true` only when *every* version every
+        /// `||` alternative admits is on the verified Ready line.
+        Range {
+            guaranteed_ready: bool,
+        },
+        /// Dist-tag, URL/`file:`/`workspace:`/`catalog:` specifier, invalid
+        /// syntax, or an unsatisfiable branch: not modelled, never guessed.
+        Unsupported,
+    }
+
+    type Ver = (u64, u64, u64);
+    /// Stable-version interval `[low, high)`; `None` is unbounded. Stable
+    /// semver is discrete, so `>17.3.0` starts at `17.3.1` and `<=17.3.0`
+    /// ends there too.
+    type Interval = (Option<Ver>, Option<Ver>);
+
+    struct Partial {
+        parts: [u64; 3],
+        /// Numeric components actually written (0 for `*`, 2 for `17.3.x`).
+        specified: usize,
+        prerelease: bool,
+    }
+
+    fn parse_partial(s: &str) -> Option<Partial> {
+        let s = s.strip_prefix('v').unwrap_or(s);
+        if s.is_empty() {
+            return None;
+        }
+        let (s, build) = match s.split_once('+') {
+            Some((a, b)) => (a, Some(b)),
+            None => (s, None),
+        };
+        if build.is_some_and(|b| {
+            b.is_empty()
+                || !b
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        }) {
+            return None;
+        }
+        let (core, pre) = match s.split_once('-') {
+            Some((a, b)) => (a, Some(b)),
+            None => (s, None),
+        };
+        if pre.is_some_and(|p| {
+            p.is_empty()
+                || p.split('.').any(|i| {
+                    i.is_empty() || !i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
+        }) {
+            return None;
+        }
+        let mut parts = [0u64; 3];
+        let mut specified = 0usize;
+        let mut wildcard = false;
+        let comps: Vec<&str> = core.split('.').collect();
+        if comps.len() > 3 {
+            return None;
+        }
+        for (i, c) in comps.iter().enumerate() {
+            if matches!(*c, "x" | "X" | "*") {
+                wildcard = true;
+            } else if wildcard || c.is_empty() || !c.chars().all(|d| d.is_ascii_digit()) {
+                return None;
+            } else {
+                parts[i] = c.parse().ok()?;
+                specified = i + 1;
+            }
+        }
+        if pre.is_some() && specified != 3 {
+            return None;
+        }
+        Some(Partial {
+            parts,
+            specified,
+            prerelease: pre.is_some(),
+        })
+    }
+
+    fn bump(v: Ver, at: usize) -> Option<Ver> {
+        match at {
+            0 => Some((v.0.checked_add(1)?, 0, 0)),
+            1 => Some((v.0, v.1.checked_add(1)?, 0)),
+            _ => Some((v.0, v.1, v.2.checked_add(1)?)),
+        }
+    }
+
+    /// One comparator (`^17.3.0`, `>=17.3`, `17.x`, …) as an interval, with
+    /// npm semantics for partial versions (`>17.3` is `>=17.4.0`, `<=17` is
+    /// `<18.0.0`, `^0.0.3` admits only `0.0.3`).
+    fn comparator(tok: &str) -> Option<(Interval, bool, Option<Partial>)> {
+        let (op, rest) = ["~>", ">=", "<=", ">", "<", "=", "^", "~"]
+            .iter()
+            .find_map(|o| tok.strip_prefix(o).map(|r| (*o, r)))
+            .unwrap_or(("", tok));
+        let p = parse_partial(rest)?;
+        let base: Ver = (p.parts[0], p.parts[1], p.parts[2]);
+        let pre = p.prerelease;
+        if p.specified == 0 {
+            // `*` / `x` / `>=*` admit anything; `>*`, `<*` etc. admit nothing.
+            return matches!(op, "" | "=" | "^" | "~" | "~>" | ">=").then_some((
+                (None, None),
+                pre,
+                None,
+            ));
+        }
+        let last = p.specified - 1;
+        let interval: Interval = match op {
+            "" | "=" => (Some(base), Some(bump(base, last)?)),
+            ">=" => (Some(base), None),
+            ">" => (Some(bump(base, last)?), None),
+            "<" => (None, Some(base)),
+            "<=" => (None, Some(bump(base, last)?)),
+            "^" => {
+                let high = if p.specified == 1 || base.0 > 0 {
+                    bump(base, 0)?
+                } else if p.specified == 2 || base.1 > 0 {
+                    bump(base, 1)?
+                } else {
+                    bump(base, 2)?
+                };
+                (Some(base), Some(high))
+            }
+            _ => (
+                // `~` / `~>`
+                Some(base),
+                Some(bump(base, if p.specified == 1 { 0 } else { 1 })?),
+            ),
+        };
+        let exact = (matches!(op, "" | "=") && p.specified == 3).then_some(p);
+        Some((interval, pre, exact))
+    }
+
+    fn intersect(a: Interval, b: Interval) -> Interval {
+        let low = match (a.0, b.0) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        };
+        let high = match (a.1, b.1) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+        (low, high)
+    }
+
+    /// Evaluate a whole npm constraint: every `||` alternative, every
+    /// space-separated (AND) comparator in it, hyphen ranges and wildcards.
+    /// A first alternative that looks Ready proves nothing about the rest
+    /// (`17.3.0 || 12.0.0` admits 12.0.0). Anything not modelled, invalid,
+    /// or unsatisfiable is `Unsupported`, never silently Ready.
+    fn evaluate(declared: &str) -> Declared {
+        let text = declared.trim();
+        if text.is_empty() {
+            return Declared::Unsupported;
+        }
+        let branches: Vec<&str> = text.split("||").collect();
+        let mut intervals: Vec<Interval> = Vec::new();
+        let mut any_prerelease = false;
+        let mut single_exact: Option<Partial> = None;
+        for branch in &branches {
+            let branch = branch.trim();
+            if branch.is_empty() {
+                return Declared::Unsupported;
+            }
+            let mut interval: Interval = (None, None);
+            let mut count = 0usize;
+            let mut exact: Option<Partial> = None;
+            if let Some((lo, hi)) = branch.split_once(" - ") {
+                // Hyphen range; a partial right side is inclusive of its line.
+                let (Some(lo), Some(hi)) = (parse_partial(lo.trim()), parse_partial(hi.trim()))
+                else {
+                    return Declared::Unsupported;
+                };
+                if lo.specified == 0 || hi.specified == 0 {
+                    return Declared::Unsupported;
+                }
+                any_prerelease |= lo.prerelease || hi.prerelease;
+                let Some(high) = bump((hi.parts[0], hi.parts[1], hi.parts[2]), hi.specified - 1)
+                else {
+                    return Declared::Unsupported;
+                };
+                interval = (Some((lo.parts[0], lo.parts[1], lo.parts[2])), Some(high));
+            } else {
+                // Join a bare operator with its version (`>= 17.3.0`).
+                let mut toks: Vec<String> = Vec::new();
+                for t in branch.split_whitespace() {
+                    if toks.last().is_some_and(|l: &String| {
+                        ["~>", ">=", "<=", ">", "<", "=", "^", "~"].contains(&l.as_str())
+                    }) {
+                        toks.last_mut().unwrap().push_str(t);
+                    } else {
+                        toks.push(t.to_string());
+                    }
+                }
+                for tok in &toks {
+                    let Some((iv, pre, ex)) = comparator(tok) else {
+                        return Declared::Unsupported;
+                    };
+                    any_prerelease |= pre;
+                    interval = intersect(interval, iv);
+                    exact = ex;
+                    count += 1;
+                }
+                if count != 1 {
+                    exact = None;
+                }
+            }
+            if let (Some(lo), Some(hi)) = interval {
+                if lo >= hi {
+                    return Declared::Unsupported; // unsatisfiable branch
+                }
+            }
+            if interval.1 == Some((0, 0, 0)) {
+                return Declared::Unsupported;
+            }
+            if branches.len() == 1 {
+                single_exact = exact;
+            }
+            intervals.push(interval);
+        }
+        if let Some(p) = single_exact {
+            return Declared::Exact {
+                ver: format!("{}.{}.{}", p.parts[0], p.parts[1], p.parts[2]),
+                prerelease: p.prerelease,
+            };
+        }
+        // Ready is verified only for 17.3+ within major 17, and npm
+        // prerelease admission is not modelled, so a prerelease comparator
+        // can never guarantee Ready.
+        let guaranteed_ready = !any_prerelease
+            && intervals.iter().all(|(lo, hi)| {
+                lo.is_some_and(|l| l >= (17, 3, 0)) && hi.is_some_and(|h| h <= (18, 0, 0))
+            });
+        Declared::Range { guaranteed_ready }
+    }
+
     pub(super) fn readiness(ver: &str) -> Readiness {
         let patch: u32 = ver
             .trim()
@@ -887,20 +1064,32 @@ mod python {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        let requirements = name == "requirements.txt";
-        if !requirements && toml::from_str::<toml::Value>(&ctx.content).is_err() {
-            // Even when a dependency line is readable (detection continues).
-            ctx.mark_assessment_error("not valid TOML");
-        }
-        let Some((line_no, declared)) = find_python_dep(&ctx.content, requirements) else {
-            // Narrow text-manifest contract: protect only when the SDK is
-            // actually in evidence but the finder could not understand the
-            // declaration (multiline array, underscore/case/egg forms), or
-            // pyproject.toml is not even valid TOML. A manifest with no
-            // stellar-sdk token protects nothing.
-            if python_ununderstood(&ctx.content, requirements) {
-                ctx.mark_baseline_protected();
+        let (found, unsupported) = if name == "requirements.txt" {
+            scan_requirements(&ctx.content)
+        } else {
+            match toml::from_str::<toml::Value>(&ctx.content) {
+                Ok(v) => {
+                    let mut decls = Vec::new();
+                    collect(&v, Ctx::No, &mut decls);
+                    let unsupported = decls.iter().any(|d| d.is_err());
+                    let found = decls
+                        .into_iter()
+                        .find_map(|d| d.ok())
+                        .map(|ver| (dep_line(&ctx.content), ver));
+                    (found, unsupported)
+                }
+                Err(_) => {
+                    // Even when a dependency line is readable (detection
+                    // continues), invalid TOML is an explicit error.
+                    ctx.mark_assessment_error("not valid TOML");
+                    (find_python_dep_text(&ctx.content), false)
+                }
             }
+        };
+        if unsupported {
+            ctx.mark_unsupported_error("unintelligible or unsupported `stellar-sdk` declaration");
+        }
+        let Some((line_no, declared)) = found else {
             return Vec::new();
         };
         let raw = ctx.lines[line_no - 1].clone();
@@ -912,20 +1101,314 @@ mod python {
         )]
     }
 
-    /// Find the `stellar-sdk` dependency in a *dependency context* — never an
-    /// arbitrary substring. A project or package **name** such as
-    /// `my-stellar-sdk-app` must not be treated as the dependency.
-    fn find_python_dep(content: &str, requirements: bool) -> Option<(usize, String)> {
+    /// PEP 503 name normalisation (`Stellar_SDK`, `stellar.sdk` → `stellar-sdk`).
+    fn normalize(s: &str) -> String {
+        let mut out = String::new();
+        for c in s.trim().chars() {
+            if matches!(c, '-' | '_' | '.') {
+                if !out.ends_with('-') {
+                    out.push('-');
+                }
+            } else {
+                out.extend(c.to_lowercase());
+            }
+        }
+        out.trim_matches('-').to_string()
+    }
+
+    fn valid_python_version(v: &str) -> bool {
+        !v.is_empty()
+            && v.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && v.chars().any(|c| c.is_ascii_digit())
+            && v.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '*' | '+' | '!' | '-' | '_')
+            })
+    }
+
+    /// A PEP 508 requirement string: `None` when it names another package,
+    /// `Some(Err)` when it names `stellar-sdk` in a form we cannot read.
+    fn parse_requirement(s: &str) -> Option<Result<String, ()>> {
+        let s = s.trim();
+        let name_end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .unwrap_or(s.len());
+        if name_end == 0 || normalize(&s[..name_end]) != KEY {
+            return None;
+        }
+        let mut rest = s[name_end..].trim_start();
+        if let Some(r) = rest.strip_prefix('[') {
+            // Extras: `[dev, test]`.
+            let Some(end) = r.find(']') else {
+                return Some(Err(()));
+            };
+            if !r[..end]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ',' | ' '))
+            {
+                return Some(Err(()));
+            }
+            rest = r[end + 1..].trim_start();
+        }
+        let rest = rest.split(';').next().unwrap_or("").trim();
+        if rest.is_empty() {
+            return Some(Ok(String::new()));
+        }
+        if let Some(url) = rest.strip_prefix('@') {
+            let url = url.trim();
+            return Some(if url.is_empty() || url.contains(char::is_whitespace) {
+                Err(())
+            } else {
+                Ok(String::new()) // direct reference: detected, no version
+            });
+        }
+        let mut first = None;
+        for spec in rest.split(',') {
+            let spec = spec.trim();
+            let Some(op) = ["===", "==", "!=", "<=", ">=", "~=", "<", ">"]
+                .iter()
+                .find(|o| spec.starts_with(**o))
+            else {
+                return Some(Err(()));
+            };
+            let v = spec[op.len()..].trim();
+            if !valid_python_version(v) {
+                return Some(Err(()));
+            }
+            first.get_or_insert_with(|| v.to_string());
+        }
+        Some(Ok(first.unwrap_or_default()))
+    }
+
+    /// A Poetry version constraint (`^10.0`, `~10`, `>=10,<11`, `*`,
+    /// `10.*`, `^10 || ^11`).
+    fn poetry_version(s: &str) -> Result<String, ()> {
+        let mut first = None;
+        for alt in s.split("||") {
+            for spec in alt.split(',') {
+                let spec = spec.trim();
+                if spec == "*" {
+                    continue;
+                }
+                let v = ["^", "~", ">=", "<=", "!=", "==", ">", "<", "="]
+                    .iter()
+                    .find_map(|o| spec.strip_prefix(o))
+                    .unwrap_or(spec)
+                    .trim();
+                if !valid_python_version(v) {
+                    return Err(());
+                }
+                first.get_or_insert_with(|| v.to_string());
+            }
+        }
+        if s.trim().is_empty() {
+            return Err(());
+        }
+        Ok(first.unwrap_or_default())
+    }
+
+    /// A keyed (Poetry-style) declaration value: constraint string, inline
+    /// table (`{version=…}` / `{git=…}` / `{path=…}`), or an array of such
+    /// tables (per-Python-version constraints).
+    fn keyed_value(v: &toml::Value) -> Result<String, ()> {
+        match v {
+            toml::Value::String(s) => poetry_version(s),
+            toml::Value::Table(t) => {
+                if let Some(ver) = t.get("version") {
+                    return ver.as_str().map(poetry_version).unwrap_or(Err(()));
+                }
+                if ["git", "path", "url", "file"]
+                    .iter()
+                    .any(|k| t.get(*k).is_some_and(|x| x.is_str()))
+                {
+                    return Ok(String::new());
+                }
+                Err(())
+            }
+            toml::Value::Array(a) if !a.is_empty() && a.iter().all(|x| x.is_table()) => {
+                let mut first = None;
+                for x in a {
+                    let v = keyed_value(x)?;
+                    first.get_or_insert(v);
+                }
+                Ok(first.unwrap_or_default())
+            }
+            _ => Err(()),
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ctx {
+        No,
+        /// Under a dependency key whose groups/arrays hold requirements.
+        Deps,
+        /// Directly under `dependencies`/`dev-dependencies`: a table here
+        /// is keyed by package name (Poetry), an array holds requirements.
+        Keyed,
+    }
+
+    /// Walk parsed pyproject TOML in dependency contexts only — project,
+    /// optional/dependency-groups, build-system, Poetry/uv/PDM/Hatch/Rye
+    /// style tables, multiline arrays included by construction. A project
+    /// name, description, keywords, or unrelated tool config mentioning
+    /// the SDK is never a declaration, and non-Stellar declarations are
+    /// never errors however they are written.
+    fn collect(v: &toml::Value, ctx: Ctx, out: &mut Vec<Result<String, ()>>) {
+        const DEP_KEYS: &[&str] = &[
+            "optional-dependencies",
+            "extra-dependencies",
+            "dependency-groups",
+            "constraint-dependencies",
+            "override-dependencies",
+            "requires",
+        ];
+        match v {
+            toml::Value::Table(t) => {
+                for (k, x) in t {
+                    let key = normalize(k);
+                    if ctx == Ctx::Keyed {
+                        if key == KEY {
+                            out.push(keyed_value(x));
+                        }
+                    } else if matches!(key.as_str(), "dependencies" | "dev-dependencies") {
+                        collect(x, Ctx::Keyed, out);
+                    } else if DEP_KEYS.contains(&key.as_str()) {
+                        collect(x, Ctx::Deps, out);
+                    } else {
+                        collect(x, ctx, out);
+                    }
+                }
+            }
+            toml::Value::Array(a) => {
+                for x in a {
+                    match x {
+                        toml::Value::String(s) if ctx != Ctx::No => {
+                            if let Some(d) = parse_requirement(s) {
+                                out.push(d);
+                            }
+                        }
+                        // e.g. dependency-groups `{include-group = "test"}`:
+                        // not a package declaration.
+                        toml::Value::Table(_) if ctx != Ctx::No => {}
+                        _ => collect(x, ctx, out),
+                    }
+                }
+            }
+            toml::Value::String(s) if ctx != Ctx::No => {
+                // A bare string where a dependency list/table belongs is
+                // the wrong shape; only a Stellar one is our error.
+                if parse_requirement(s).is_some() {
+                    out.push(Err(()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dep_line(content: &str) -> usize {
+        for (i, line) in content.lines().enumerate() {
+            let t = line.trim();
+            if t.starts_with('#')
+                || ["name", "description", "keywords"]
+                    .iter()
+                    .any(|k| t.starts_with(k) && t[k.len()..].trim_start().starts_with('='))
+            {
+                continue;
+            }
+            let norm: String = t
+                .chars()
+                .map(|c| match c {
+                    '_' | '.' => '-',
+                    c => c.to_ascii_lowercase(),
+                })
+                .collect();
+            if norm.match_indices(KEY).any(|(p, _)| {
+                let before = norm[..p].chars().last();
+                let after = norm[p + KEY.len()..].chars().next();
+                !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-')
+                    && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-')
+            }) {
+                return i + 1;
+            }
+        }
+        1
+    }
+
+    fn scan_requirements(content: &str) -> (Option<(usize, String)>, bool) {
+        // Join backslash continuations (`--hash=` lines), keeping the
+        // starting line number.
+        let mut logical: Vec<(usize, String)> = Vec::new();
+        for (i, line) in content.lines().enumerate() {
+            if let Some(last) = logical.last_mut() {
+                if last.1.trim_end().ends_with('\\') {
+                    let cut = last.1.trim_end().len() - 1;
+                    last.1.truncate(cut);
+                    last.1.push(' ');
+                    last.1.push_str(line.trim());
+                    continue;
+                }
+            }
+            logical.push((i + 1, line.to_string()));
+        }
+        let mut found = None;
+        let mut unsupported = false;
+        for (line_no, line) in logical {
+            let mut t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            // A comment needs whitespace before `#`; `#egg=` fragments stay.
+            if let Some(p) = t.find(" #").or_else(|| t.find("\t#")) {
+                t = t[..p].trim_end();
+            }
+            let owned: String = t
+                .split_whitespace()
+                .filter(|w| !w.starts_with("--hash="))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let t = owned.as_str();
+            let editable = t
+                .strip_prefix("-e ")
+                .or_else(|| t.strip_prefix("--editable "))
+                .or_else(|| t.strip_prefix("--editable="));
+            if t.starts_with('-') && editable.is_none() {
+                continue; // -r/-c/--index-url/…: not a declaration here
+            }
+            let t = editable.unwrap_or(t).trim();
+            if let Some(p) = t.find("#egg=") {
+                let egg = t[p + 5..].split(['&', ';', ' ']).next().unwrap_or("");
+                if normalize(egg) == KEY {
+                    found.get_or_insert((line_no, String::new()));
+                }
+                continue;
+            }
+            match parse_requirement(t) {
+                Some(Ok(ver)) => {
+                    found.get_or_insert((line_no, ver));
+                }
+                Some(Err(())) => unsupported = true,
+                None => {
+                    // A bare SDK archive/VCS URL with no `#egg=`.
+                    let norm = normalize(t);
+                    if (t.contains("://") || t.contains(".whl") || t.contains(".tar.gz"))
+                        && norm.contains(KEY)
+                    {
+                        found.get_or_insert((line_no, String::new()));
+                    }
+                }
+            }
+        }
+        (found, unsupported)
+    }
+
+    /// Text fallback used only when pyproject.toml is not valid TOML (an
+    /// error is already recorded; a readable declaration still counts).
+    fn find_python_dep_text(content: &str) -> Option<(usize, String)> {
         for (i, line) in content.lines().enumerate() {
             let t = line.trim();
             if t.is_empty() || t.starts_with('#') {
                 continue;
             }
-            let rest: Option<&str> = if requirements {
-                // requirements.txt: the requirement starts the line.
-                t.strip_prefix(KEY)
-            } else if let Some(r0) = t.strip_prefix(KEY) {
-                // pyproject [tool.poetry.dependencies]: `stellar-sdk = "..."`.
+            let rest: Option<&str> = if let Some(r0) = t.strip_prefix(KEY) {
                 let r = r0.trim_start();
                 if r.starts_with('=') || r.starts_with('{') {
                     Some(r)
@@ -933,13 +1416,11 @@ mod python {
                     None
                 }
             } else if t.contains('[') && t.contains(']') {
-                // pyproject [project] dependencies array: `["stellar-sdk>=…"]`.
                 array_dep_rest(t, KEY)
             } else {
                 None
             };
             let Some(rest) = rest else { continue };
-            // Name boundary: `stellar-sdk-extra` is a different package.
             if rest
                 .chars()
                 .next()
@@ -950,37 +1431,6 @@ mod python {
             return Some((i + 1, python_version_after(rest)));
         }
         None
-    }
-
-    fn python_ununderstood(content: &str, requirements: bool) -> bool {
-        if requirements {
-            let lower = content.to_lowercase();
-            return token_mentioned(&lower, KEY, "#")
-                || token_mentioned(&lower, "stellar_sdk", "#");
-        }
-        let Ok(v) = toml::from_str::<toml::Value>(content) else {
-            return true; // not valid TOML at all
-        };
-        fn walk(v: &toml::Value) -> bool {
-            match v {
-                toml::Value::Table(t) => t.iter().any(|(k, x)| {
-                    // A project *name* is not a dependency.
-                    k != "name" && (k == KEY || k == "stellar_sdk" || walk(x))
-                }),
-                toml::Value::Array(a) => a.iter().any(walk),
-                toml::Value::String(s) => {
-                    let s = s.trim().to_lowercase();
-                    [KEY, "stellar_sdk"].iter().any(|k| {
-                        s.strip_prefix(k).is_some_and(|rest| {
-                            rest.is_empty()
-                                || rest.starts_with(['<', '>', '=', '!', '~', '[', ' ', ';', '@'])
-                        })
-                    })
-                }
-                _ => false,
-            }
-        }
-        walk(&v)
     }
 
     fn lockfile_version(ctx: &FileCtx) -> Option<String> {
@@ -1026,17 +1476,12 @@ mod go {
     const MODULE_ALT: &str = "github.com/stellar/go";
 
     pub(crate) fn scan(ctx: &FileCtx) -> Vec<Finding> {
-        let mut out = Vec::new();
-        // Module mentioned on a non-comment line but no version the finder
-        // understands (bare require, replace-only): protect, do not guess.
-        for module in [MODULE, MODULE_ALT] {
-            if find_go_dep(&ctx.content, module).is_none()
-                && token_mentioned(&ctx.content, module, "//")
-            {
-                ctx.mark_baseline_protected();
-            }
+        let parsed = parse_go_mod(&ctx.content);
+        if parsed.unsupported {
+            ctx.mark_unsupported_error("unintelligible or unsupported Stellar module declaration");
         }
-        if let Some((line_no, declared)) = find_go_dep(&ctx.content, MODULE) {
+        let mut out = Vec::new();
+        if let Some((line_no, declared)) = parsed.require(MODULE) {
             let raw = ctx.lines[line_no - 1].clone();
             out.extend(go_finding(
                 ctx,
@@ -1047,7 +1492,7 @@ mod go {
                 &ctx.content,
             ));
         }
-        if let Some((line_no, _)) = find_go_dep(&ctx.content, MODULE_ALT) {
+        if let Some((line_no, _)) = parsed.require(MODULE_ALT) {
             let raw = ctx.lines[line_no - 1].clone();
             out.push(unknown_finding(
                 ctx,
@@ -1060,6 +1505,121 @@ mod go {
             ));
         }
         out
+    }
+
+    struct GoMod {
+        requires: Vec<(String, usize, String)>,
+        unsupported: bool,
+    }
+
+    impl GoMod {
+        fn require(&self, module: &str) -> Option<(usize, String)> {
+            self.requires
+                .iter()
+                .find(|(m, _, _)| m == module)
+                .map(|(_, l, v)| (*l, v.clone()))
+        }
+    }
+
+    fn valid_go_version(v: &str) -> bool {
+        let Some(rest) = v.strip_prefix('v') else {
+            return false;
+        };
+        let (core, suffix) = match rest.find(['-', '+']) {
+            Some(p) => (&rest[..p], &rest[p..]),
+            None => (rest, ""),
+        };
+        let comps: Vec<&str> = core.split('.').collect();
+        (2..=3).contains(&comps.len())
+            && comps
+                .iter()
+                .all(|c| !c.is_empty() && c.chars().all(|d| d.is_ascii_digit()))
+            && suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '+'))
+            && !suffix.ends_with(['-', '.', '+'])
+    }
+
+    /// Directive-aware `go.mod` read (single-line and block forms).
+    /// `exclude`/`retract` are not dependencies and never errors; a Stellar
+    /// `require` with no/invalid version, a major-suffix SDK module, a
+    /// Stellar `replace` with no `require`, or a Stellar module outside
+    /// any directive we model is explicit unsupported, not a silent skip.
+    /// Non-Stellar lines are never errors.
+    fn parse_go_mod(content: &str) -> GoMod {
+        let relevant =
+            |m: &str| m == MODULE || m == MODULE_ALT || m.starts_with(&format!("{MODULE}/"));
+        let mut requires = Vec::new();
+        let mut replaced: Vec<String> = Vec::new();
+        let mut unsupported = false;
+        let mut block: Option<String> = None;
+        for (i, line) in content.lines().enumerate() {
+            let t = line.split("//").next().unwrap_or("").trim();
+            if t.is_empty() {
+                continue;
+            }
+            let (directive, rest) = if let Some(b) = &block {
+                if t.starts_with(')') {
+                    block = None;
+                    continue;
+                }
+                (b.clone(), t)
+            } else {
+                let (word, rest) = match t.split_once(char::is_whitespace) {
+                    Some((w, r)) => (w, r.trim()),
+                    None => (t, ""),
+                };
+                if rest == "(" {
+                    block = Some(word.to_string());
+                    continue;
+                }
+                (word.to_string(), rest)
+            };
+            match directive.as_str() {
+                "require" => {
+                    let mut toks = rest.split_whitespace();
+                    let Some(module) = toks.next() else { continue };
+                    if !relevant(module) {
+                        continue;
+                    }
+                    match toks.next() {
+                        Some(v)
+                            if (module == MODULE || module == MODULE_ALT)
+                                && valid_go_version(v) =>
+                        {
+                            requires.push((module.to_string(), i + 1, v.to_string()))
+                        }
+                        _ => unsupported = true,
+                    }
+                }
+                "replace" => {
+                    let left = rest.split("=>").next().unwrap_or("").trim();
+                    if let Some(module) = left.split_whitespace().next() {
+                        if relevant(module) {
+                            replaced.push(module.to_string());
+                        }
+                    }
+                }
+                "module" | "go" | "toolchain" | "exclude" | "retract" | "use" => {}
+                _ => {
+                    if t.split_whitespace().any(relevant) {
+                        unsupported = true;
+                    }
+                }
+            }
+        }
+        // A replace only takes effect on a required module; on its own the
+        // SDK's presence/version is not provable from this file.
+        if replaced
+            .iter()
+            .any(|m| !requires.iter().any(|(r, _, _)| r == m))
+        {
+            unsupported = true;
+        }
+        GoMod {
+            requires,
+            unsupported,
+        }
     }
 
     fn go_finding(
@@ -1128,32 +1688,6 @@ mod go {
         }
     }
 
-    fn find_go_dep(content: &str, module: &str) -> Option<(usize, String)> {
-        let mut in_skip_block = false;
-        for (i, line) in content.lines().enumerate() {
-            let t = line.trim();
-            // `exclude`/`replace` versions are not the required version
-            // (replace is handled separately by `go_replace`).
-            if in_skip_block {
-                if t.starts_with(')') {
-                    in_skip_block = false;
-                }
-                continue;
-            }
-            if t.starts_with("exclude (") || t.starts_with("replace (") {
-                in_skip_block = true;
-                continue;
-            }
-            if t.starts_with("//") || t.starts_with("exclude ") || t.starts_with("replace ") {
-                continue;
-            }
-            if let Some(v) = go_module_version(&format!("{t}\n"), module) {
-                return Some((i + 1, v));
-            }
-        }
-        None
-    }
-
     fn readiness(ver: &str) -> Readiness {
         match parse_major_minor(ver) {
             Some((0, m)) if m >= 8 => Readiness::Ready,
@@ -1202,7 +1736,7 @@ fn go_replace(content: &str, module: &str) -> Replace {
 
 fn parse_replace(rest: &str, module: &str) -> Option<Replace> {
     let (left, right) = rest.split_once("=>")?;
-    if left.trim() != module {
+    if left.split_whitespace().next() != Some(module) {
         return None;
     }
     // Target is either `<module> vX.Y.Z` or a local path / other source.
@@ -1224,10 +1758,11 @@ mod elixir {
     const APP: &str = "stellar_sdk";
 
     pub(crate) fn scan(ctx: &FileCtx) -> Vec<Finding> {
-        let Some((line_no, declared)) = find_mix_dep(&ctx.content) else {
-            if token_mentioned(&ctx.content, &format!(":{APP}"), "#") {
-                ctx.mark_baseline_protected();
-            }
+        let (found, unsupported) = find_mix_deps(&ctx.content);
+        if unsupported {
+            ctx.mark_unsupported_error("unintelligible or unsupported `:stellar_sdk` declaration");
+        }
+        let Some((line_no, declared)) = found else {
             return Vec::new();
         };
         let raw = ctx.lines[line_no - 1].clone();
@@ -1239,29 +1774,85 @@ mod elixir {
         )]
     }
 
-    fn find_mix_dep(content: &str) -> Option<(usize, String)> {
-        for (i, line) in content.lines().enumerate() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            let prefix = format!(":{APP},");
-            let Some(pos) = t.find(&prefix) else {
-                continue;
-            };
-            let rest = t[pos + prefix.len()..].trim_start();
-            // A git/path/branch source carries no hex version: report unknown
-            // rather than surfacing the URL/path as a "version".
-            if is_mix_source_dep(rest) {
-                return Some((i + 1, String::new()));
-            }
-            if let Some(v) = quoted_after(rest) {
-                if !v.is_empty() {
-                    return Some((i + 1, v));
+    /// Blank out `#` comments (outside strings), preserving offsets/lines.
+    fn strip_comments(content: &str) -> String {
+        let mut out = String::with_capacity(content.len());
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut comment = false;
+        for c in content.chars() {
+            if comment {
+                if c == '\n' {
+                    comment = false;
+                    out.push(c);
+                } else {
+                    out.push(' ');
                 }
+            } else if in_str {
+                out.push(c);
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+            } else if c == '#' {
+                comment = true;
+                out.push(' ');
+            } else {
+                in_str = c == '"';
+                out.push(c);
             }
         }
-        None
+        out
+    }
+
+    /// Dependency tuples `{:stellar_sdk, …}`, across lines and whitespace
+    /// (`{:stellar_sdk,\n "~> 0.23", only: :dev}`). A quoted requirement or
+    /// a git/path source is understood; a variable/attribute/call in the
+    /// requirement position, or a bare tuple, is explicit unsupported.
+    /// A bare `:stellar_sdk` atom elsewhere (`extra_applications`) is not a
+    /// dependency declaration and never an error.
+    fn find_mix_deps(content: &str) -> (Option<(usize, String)>, bool) {
+        let text = strip_comments(content);
+        let needle = format!(":{APP}");
+        let mut found = None;
+        let mut unsupported = false;
+        let mut from = 0usize;
+        while let Some(pos) = text[from..].find(&needle) {
+            let p = from + pos;
+            from = p + needle.len();
+            let after = &text[p + needle.len()..];
+            if after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            // Must open a tuple: `{` then only whitespace before the atom.
+            if !text[..p].trim_end().ends_with('{') {
+                continue;
+            }
+            let line_no = text[..p].matches('\n').count() + 1;
+            let Some(rest) = after.trim_start().strip_prefix(',') else {
+                unsupported = true;
+                continue;
+            };
+            let rest = rest.trim_start();
+            if is_mix_source_dep(rest) {
+                found.get_or_insert((line_no, String::new()));
+            } else if let Some(v) = rest
+                .strip_prefix('"')
+                .and_then(|r| r.split('"').next().filter(|v| !v.trim().is_empty()))
+            {
+                found.get_or_insert((line_no, v.to_string()));
+            } else {
+                unsupported = true;
+            }
+        }
+        (found, unsupported)
     }
 
     fn mix_lock_version(ctx: &FileCtx) -> Option<String> {
@@ -1599,15 +2190,6 @@ mod tests {
     }
 
     #[test]
-    fn go_module_version_extracts() {
-        let gomod = "require github.com/stellar/go-stellar-sdk v0.8.0\n";
-        assert_eq!(
-            go_module_version(gomod, "github.com/stellar/go-stellar-sdk").as_deref(),
-            Some("v0.8.0")
-        );
-    }
-
-    #[test]
     fn js_readiness_thresholds() {
         // 16.4.0 throws on muxed contract addresses (its own release notes).
         assert_eq!(
@@ -1807,6 +2389,237 @@ mod tests {
             "module m\n\ngo 1.25\n\nrequire github.com/stellar/go-stellar-sdk v0.8.0\n",
         ))
         .is_empty());
+    }
+
+    // ---- constraint evaluation / unintelligible declarations ----
+
+    fn js_constraint(c: &str) -> (Vec<Finding>, FileCtx) {
+        let src = format!(
+            "{{\"dependencies\":{{\"@stellar/stellar-sdk\":{}}}}}\n",
+            serde_json::to_string(c).unwrap()
+        );
+        let c = ctx("package.json", &src);
+        let f = js::scan(&c);
+        (f, c)
+    }
+
+    #[test]
+    fn js_constraint_every_alternative_must_be_ready() {
+        for c in [
+            "17.3.0",
+            "=v17.3.0",
+            "^17.3.0",
+            "~17.3.0",
+            "17.3.x",
+            "17.3",
+            ">=17.3.0 <18.0.0",
+            ">= 17.3.0 < 18",
+            ">17.3.0 <=17.9.0",
+            "17.3.0 || 17.4.0",
+            "^17.3.0 || ~17.5.0",
+            "17.3.0 - 17.5.0",
+        ] {
+            let (f, c2) = js_constraint(c);
+            assert!(
+                f.is_empty() && c2.assessment_errors().is_empty(),
+                "{c}: {f:?} {:?}",
+                c2.assessment_errors()
+            );
+        }
+        // Evaluable, but admits versions outside the verified line: a
+        // finding, never clean and never an error. The first case is the
+        // false-clean this fixes (only the first alternative was read).
+        for c in [
+            "17.3.0 || 12.0.0",
+            "12.0.0 || 17.3.0",
+            "^17.3.0 || ^16.0.0",
+            "*",
+            "x",
+            "17.x",
+            "17",
+            ">=17.3.0",
+            "<18",
+            "^17.2.0",
+            ">=17.3.0 <19.0.0",
+            "17.3.0 - 18.0.0",
+            ">17.3",
+            "^17.3.0-rc.1",
+        ] {
+            let (f, c2) = js_constraint(c);
+            assert_eq!(f.len(), 1, "{c} must not be clean");
+            assert_eq!(f[0].kind, Kind::ManualReview, "{c}");
+            assert!(c2.assessment_errors().is_empty(), "{c}");
+        }
+    }
+
+    #[test]
+    fn js_unsupported_or_invalid_constraint_is_error_not_clean() {
+        for c in [
+            "latest",
+            "git+https://github.com/stellar/js-stellar-sdk.git",
+            "file:../sdk",
+            "workspace:*",
+            "catalog:",
+            "17.3.0 || garbage",
+            "17.3.0 ||",
+            ">=17.3.0 <17.3.0",
+            ">=17.3.0 <17.0.0",
+            "17.3.0abc",
+            "=>17.3.0",
+            "^",
+            "",
+            "17.3.0,",
+            "1.2.3.4",
+        ] {
+            let (f, c2) = js_constraint(c);
+            assert!(f.is_empty(), "{c}: {f:?}");
+            assert!(!c2.assessment_errors().is_empty(), "{c} must error");
+            assert!(c2.baseline_protected(), "{c}");
+        }
+        // Non-Stellar specifiers, however written, are not our error.
+        let src = "{\"dependencies\":{\"react\":\"latest\",\"lodash\":\"git+https://x/y.git\",\"@stellar/stellar-sdk\":\"^17.3.0\"}}\n";
+        let c = ctx("package.json", src);
+        assert!(js::scan(&c).is_empty());
+        assert!(
+            c.assessment_errors().is_empty(),
+            "{:?}",
+            c.assessment_errors()
+        );
+    }
+
+    #[test]
+    fn python_multiline_and_common_forms_are_detected() {
+        for src in [
+            "[project]\nname = \"app\"\ndependencies = [\n  \"requests>=2\", # http\n  \"stellar-sdk>=10\",\n]\n",
+            "[project]\ndependencies = [\n    'Stellar_SDK[dev] >= 10, <11',\n]\n",
+            "[project.optional-dependencies]\ntest = [\n  \"stellar-sdk\",\n]\n",
+            "[dependency-groups]\ndev = [{include-group = \"test\"}, \"stellar-sdk~=10.0\"]\ntest = []\n",
+            "[build-system]\nrequires = [\n  \"stellar-sdk>=10\",\n]\n",
+            "[tool.poetry.dependencies.stellar-sdk]\nversion = \"^10.0\"\n",
+            "[tool.poetry.group.dev.dependencies]\nstellar-sdk = { version = \"^10\", extras = [\"dev\"] }\n",
+            "[tool.poetry.dependencies]\nstellar-sdk = [{version = \"^10\", python = \"<3.12\"}, {version = \"^11\"}]\n",
+            "[tool.poetry.dependencies]\nstellar-sdk = { git = \"https://example.com/sdk.git\" }\n",
+            "[tool.hatch.envs.default]\ndependencies = [\n  \"stellar-sdk @ https://example.com/sdk.whl\",\n]\n",
+        ] {
+            let c = ctx("pyproject.toml", src);
+            let f = python::scan(&c);
+            assert_eq!(f.len(), 1, "{src}");
+            assert!(c.assessment_errors().is_empty(), "{src}: {:?}", c.assessment_errors());
+        }
+        // Line attribution lands on the multiline element itself.
+        let src = "[project]\ndependencies = [\n  \"requests>=2\",\n  \"stellar-sdk>=10\",\n]\n";
+        let f = python::scan(&ctx("pyproject.toml", src));
+        assert_eq!(f[0].line, Some(4), "{f:?}");
+        for src in [
+            "stellar_sdk==10.0.0\n",
+            "-e git+https://example.com/sdk.git#egg=stellar-sdk\n",
+            "stellar-sdk==10.0.0 \\\n    --hash=sha256:abc\n",
+            "  stellar-sdk [dev] >=10 ; python_version >= \"3.9\"  # sdk\n",
+        ] {
+            let c = ctx("requirements.txt", src);
+            assert_eq!(python::scan(&c).len(), 1, "{src}");
+            assert!(c.assessment_errors().is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn python_unintelligible_stellar_is_error_others_are_not() {
+        for (file, src) in [
+            (
+                "pyproject.toml",
+                "[project]\ndependencies = [\"stellar-sdk>=\"]\n",
+            ),
+            (
+                "pyproject.toml",
+                "[project]\ndependencies = [\"stellar-sdk wrapper\"]\n",
+            ),
+            (
+                "pyproject.toml",
+                "[tool.poetry.dependencies]\nstellar-sdk = 123\n",
+            ),
+            (
+                "pyproject.toml",
+                "[tool.poetry.dependencies]\nstellar-sdk = {}\n",
+            ),
+            (
+                "pyproject.toml",
+                "[project]\ndependencies = \"stellar-sdk>=10\"\n",
+            ),
+            ("requirements.txt", "stellar-sdk>>10\n"),
+        ] {
+            let c = ctx(file, src);
+            assert!(python::scan(&c).is_empty(), "{src}");
+            assert!(!c.assessment_errors().is_empty(), "{src} must error");
+            assert!(c.baseline_protected(), "{src}");
+        }
+        // Ordinary manifests: mentions and odd non-Stellar declarations.
+        let src = "[project]\nname = \"app\"\ndescription = \"stellar-sdk wrapper\"\nkeywords = [\"stellar-sdk\"]\ndependencies = [\n  \"requests>=\",\n]\n[tool.lint]\nignore = [\"stellar-sdk\"]\n";
+        let c = ctx("pyproject.toml", src);
+        assert!(python::scan(&c).is_empty());
+        assert!(
+            c.assessment_errors().is_empty(),
+            "{:?}",
+            c.assessment_errors()
+        );
+        assert!(!c.baseline_protected());
+    }
+
+    #[test]
+    fn go_unintelligible_stellar_is_error_others_are_not() {
+        for src in [
+            "module m\nrequire github.com/stellar/go-stellar-sdk\n",
+            "module m\nrequire (\n\tgithub.com/stellar/go-stellar-sdk latest\n)\n",
+            "module m\nreplace github.com/stellar/go-stellar-sdk => ../sdk\n",
+            "module m\nrequire github.com/stellar/go-stellar-sdk/v2 v2.0.0\n",
+        ] {
+            let c = ctx("go.mod", src);
+            assert!(go::scan(&c).is_empty(), "{src}");
+            assert!(!c.assessment_errors().is_empty(), "{src} must error");
+            assert!(c.baseline_protected(), "{src}");
+        }
+        // Exclude-only, comments, own module, odd non-Stellar lines: clean.
+        let src = "module example.com/m\n\ngo 1.25\n\nexclude github.com/stellar/go-stellar-sdk v0.7.0\n// require github.com/stellar/go-stellar-sdk v0.7.0\nrequire example.com/other\n";
+        let c = ctx("go.mod", src);
+        assert!(go::scan(&c).is_empty());
+        assert!(
+            c.assessment_errors().is_empty(),
+            "{:?}",
+            c.assessment_errors()
+        );
+        // A versioned replace left side still resolves.
+        let src = "module m\nrequire github.com/stellar/go-stellar-sdk v0.7.3\nreplace github.com/stellar/go-stellar-sdk v0.7.3 => github.com/stellar/go-stellar-sdk v0.9.0\n";
+        assert!(go::scan(&ctx("go.mod", src)).is_empty());
+    }
+
+    #[test]
+    fn elixir_multiline_detected_unintelligible_is_error() {
+        for src in [
+            "defp deps do\n  [\n    {:stellar_sdk,\n     \"~> 0.23\",\n     only: :dev},\n  ]\nend\n",
+            "defp deps do [{ :stellar_sdk ,\n  github: \"kommitters/stellar_sdk\"}] end\n",
+        ] {
+            let c = ctx("mix.exs", src);
+            assert_eq!(elixir::scan(&c).len(), 1, "{src}");
+            assert!(c.assessment_errors().is_empty(), "{src}");
+        }
+        for src in [
+            "defp deps do [{:stellar_sdk, @stellar_version}] end\n",
+            "defp deps do [{:stellar_sdk}] end\n",
+            "defp deps do [{:stellar_sdk, version()}] end\n",
+        ] {
+            let c = ctx("mix.exs", src);
+            assert!(elixir::scan(&c).is_empty(), "{src}");
+            assert!(!c.assessment_errors().is_empty(), "{src} must error");
+            assert!(c.baseline_protected(), "{src}");
+        }
+        // Bare atom, comment, and non-Stellar variable deps: clean.
+        let src = "# {:stellar_sdk, @v}\ndef application, do: [extra_applications: [:logger, :stellar_sdk]]\ndefp deps do [{:jason, @jason_version}] end\n";
+        let c = ctx("mix.exs", src);
+        assert!(elixir::scan(&c).is_empty());
+        assert!(
+            c.assessment_errors().is_empty(),
+            "{:?}",
+            c.assessment_errors()
+        );
     }
 
     fn js_readiness(ver: &str) -> Readiness {
