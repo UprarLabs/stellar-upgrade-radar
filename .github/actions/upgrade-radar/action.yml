@@ -6,7 +6,7 @@
 # cargo registry + build output. When release binaries ship, this Action
 # can switch to downloading a checksummed binary instead.
 name: "Stellar Upgrade Radar"
-description: "Run stellar-upgrade-radar as a CI gate: fails when findings meet the configured severity threshold."
+description: "Run stellar-upgrade-radar: reports clean/findings/error status; findings fail the step unless fail-on-findings is false, and an incomplete or errored scan always fails."
 inputs:
   min-severity:
     description: "Minimum severity to report: info, low, medium, high, or critical. Lower-severity findings are dropped."
@@ -16,6 +16,17 @@ inputs:
     description: "Project directory (or single file) to scan, relative to the checked-out repository."
     required: false
     default: "."
+  fail-on-findings:
+    description: "Fail the step when findings are reported (CLI 1): true (default) or false. An incomplete or errored scan (CLI 2) always fails. Any other value fails closed."
+    required: false
+    default: "true"
+outputs:
+  exit-code:
+    description: "CLI exit code: 0 completed without findings, 1 completed with findings, 2 incomplete/errored scan (never clean; 2 beats 1)."
+    value: ${{ steps.check.outputs.exit-code }}
+  status:
+    description: "clean (CLI 0), findings (CLI 1; the step fails unless fail-on-findings is false), or error (CLI 2 or invalid input; the step always fails). Outputs from a failed composite step may not be surfaced by GitHub."
+    value: ${{ steps.check.outputs.status }}
 runs:
   using: "composite"
   steps:
@@ -48,5 +59,10 @@ runs:
       run: cargo +1.100.0 build --release --locked --manifest-path "${TOOL_ROOT}/Cargo.toml"
 
     - name: Run upgrade-readiness check
+      id: check
       shell: bash
-      run: '"${TOOL_ROOT}/target/release/stellar-upgrade-radar" check "${{ inputs.path }}" --min-severity "${{ inputs.min-severity }}"'
+      env:
+        RADAR_PATH: ${{ inputs.path }}
+        RADAR_MIN_SEVERITY: ${{ inputs.min-severity }}
+        RADAR_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: bash "${GITHUB_ACTION_PATH}/run-check.sh"

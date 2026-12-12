@@ -102,21 +102,24 @@ jobs:
   upgrade-radar:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check Protocol 30 upgrade readiness
-        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@main
+        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@445da22609c483210b29aa22735e433f7fd11f6e
         with:
           path: .
           min-severity: medium
 ```
 
-Inputs: `path` (default `.`) and `min-severity` (`info`, `low`, `medium`,
-`high`, `critical`; default `low`). The Action builds the tool from source
+Inputs: `path` (default `.`), `min-severity` (`info`, `low`, `medium`,
+`high`, `critical`; default `low`), and `fail-on-findings` (default `true`;
+`false` reports findings through the outputs without failing the step, while
+an incomplete or errored scan always fails). The Action builds the tool from source
 with a pinned Rust toolchain and a cached cargo build — the v0.1.0 release
 ships no prebuilt binaries yet, so there is nothing to download; see
 `.github/actions/upgrade-radar/README.md` for the full tradeoff, the
-exit-code semantics, and the example workflow. Pin to a release tag
-(`@v0.2.0`) once that release ships.
+exit-code semantics, and the example workflow. No release tag contains this
+Action yet, so the examples pin a full, immutable commit SHA; update the pin
+deliberately, or move to a release tag once one ships.
 
 # Output
 

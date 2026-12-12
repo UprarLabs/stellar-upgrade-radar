@@ -8,13 +8,23 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   upgrade-radar:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Check Protocol 30 upgrade readiness
-        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@main
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Findings (CLI 1) fail this step by default; an incomplete or
+      # errored scan (CLI 2) always fails it. No extra gate step is
+      # needed. Set fail-on-findings: false only if you want to read
+      # the status/exit-code outputs and gate yourself -- errors still
+      # fail either way. The Action is pinned to a full commit SHA
+      # (the fail-on-findings fix), never a moving branch ref.
+      - name: Check six Protocol 30 patterns
+        id: radar
+        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@445da22609c483210b29aa22735e433f7fd11f6e
         with:
           path: .
           min-severity: medium
