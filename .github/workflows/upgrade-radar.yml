@@ -1,9 +1,9 @@
 # Self-check: dogfood the reusable upgrade-radar Action against this
-# repo's own fixtures. Contract: CLI 0 -> status clean, CLI 1 -> status
-# findings (the Action step succeeds; jobs assert the outputs), CLI 2 ->
-# the Action step fails. Exit 2 is never masked: the only
-# continue-on-error is the dedicated error job, which then asserts the
-# step really failed.
+# repo's own fixtures. Contract: CLI 0 -> status clean; CLI 1 ->
+# findings, failing the Action step by default and succeeding only
+# with fail-on-findings: false; CLI 2 -> the Action step always fails,
+# opt-out or not. continue-on-error appears only in the jobs that must
+# observe a failure, and each then asserts the step really failed.
 name: Upgrade Radar (self-check)
 
 on:
@@ -38,14 +38,37 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Scan the not-ready example
+      # Default gate: findings (CLI 1) must fail the step, with no
+      # fail-on-findings input supplied. continue-on-error exists only
+      # so the next step can assert the failure.
+      - name: Scan the not-ready example (must fail by default)
+        id: scan
+        continue-on-error: true
+        uses: ./.github/actions/upgrade-radar
+        with:
+          path: examples/not-ready
+      # Outputs of a failed composite step are not asserted: GitHub
+      # does not reliably surface them. The findings outputs are
+      # asserted by findings-opt-out below instead.
+      - name: Assert findings failed the step by default
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.scan.outcome }}
+        run: test "$OUTCOME" = "failure"
+
+  findings-opt-out:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Scan the not-ready example with fail-on-findings false
         id: scan
         uses: ./.github/actions/upgrade-radar
         with:
           path: examples/not-ready
-      # Findings are a valid result, not a step failure -- but this job
-      # is not blindly green: it fails unless findings were really
-      # reported with CLI exit code 1.
+          fail-on-findings: false
+      # Explicit opt-out: the step succeeds, but this job is not
+      # blindly green -- it fails unless findings were really reported
+      # with CLI exit code 1.
       - name: Assert findings, not clean and not an errored scan
         shell: bash
         env:
@@ -60,7 +83,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Malformed package-lock.json next to a manifest that consults it:
-      # CLI exit 2. continue-on-error exists only so the next step can
+      # CLI exit 2. fail-on-findings: false is set deliberately: an
+      # errored scan must fail even when findings would not.
+      # continue-on-error exists only so the next step can
       # assert the failure; without it this job would simply fail, which
       # is also the consumer-visible behaviour.
       - name: Scan the malformed-companion fixture (must fail)
@@ -69,6 +94,7 @@ jobs:
         uses: ./.github/actions/upgrade-radar
         with:
           path: .github/actions/upgrade-radar/fixtures/error
+          fail-on-findings: false
       # Composite-Action outputs are not asserted here: GitHub does not
       # reliably surface them from a failed composite step, and that
       # hosted behaviour is unverified. The outcome is the gate.

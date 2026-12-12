@@ -31,7 +31,17 @@ fn write(dir: &Path, rel: &str, text: &str) {
 }
 
 /// Returns (step exit code, GITHUB_OUTPUT contents, stdout).
+/// The Action default: fail-on-findings=true.
 fn run_action(path: &str, severity: &str, binary: &str, cwd: &Path) -> (i32, String, String) {
+    run_action_gate(path, severity, "true", binary, cwd)
+}
+fn run_action_gate(
+    path: &str,
+    severity: &str,
+    fail_on_findings: &str,
+    binary: &str,
+    cwd: &Path,
+) -> (i32, String, String) {
     let out_file = std::env::temp_dir().join(format!(
         "sur_action_output_{}_{}",
         std::process::id(),
@@ -45,6 +55,7 @@ fn run_action(path: &str, severity: &str, binary: &str, cwd: &Path) -> (i32, Str
         .current_dir(cwd)
         .env("RADAR_PATH", path)
         .env("RADAR_MIN_SEVERITY", severity)
+        .env("RADAR_FAIL_ON_FINDINGS", fail_on_findings)
         .env("RADAR_BINARY", binary)
         .env("GITHUB_OUTPUT", &out_file)
         .output()
@@ -66,9 +77,15 @@ fn action_maps_clean_findings_and_error() {
     let (code, outputs, _) = run_action(dir.to_str().unwrap(), "low", bin(), &dir);
     assert_eq!((code, outputs.as_str()), (0, "exit-code=0\nstatus=clean\n"));
 
-    // Findings: the step succeeds, the outputs carry the truth.
+    // Findings fail the step by default (fail-on-findings=true).
     write(&dir, "src/lib.rs", FINDING);
     let (code, outputs, _) = run_action(dir.to_str().unwrap(), "low", bin(), &dir);
+    assert_eq!(
+        (code, outputs.as_str()),
+        (1, "exit-code=1\nstatus=findings\n")
+    );
+    // Explicit opt-out: the step succeeds, the outputs carry the truth.
+    let (code, outputs, _) = run_action_gate(dir.to_str().unwrap(), "low", "false", bin(), &dir);
     assert_eq!(
         (code, outputs.as_str()),
         (0, "exit-code=1\nstatus=findings\n")
@@ -84,29 +101,52 @@ fn action_maps_clean_findings_and_error() {
     let (code, outputs, stdout) = run_action(dir.to_str().unwrap(), "low", bin(), &dir);
     assert_eq!((code, outputs.as_str()), (2, "exit-code=2\nstatus=error\n"));
     assert!(stdout.contains("ERROR:"), "{stdout}");
+    // The opt-out never covers errors: CLI 2 fails either way.
+    let (code, outputs, _) = run_action_gate(dir.to_str().unwrap(), "low", "false", bin(), &dir);
+    assert_eq!((code, outputs.as_str()), (2, "exit-code=2\nstatus=error\n"));
 
     // The committed dogfood fixtures behave as the workflow asserts.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for (rel, sev, want) in [
-        ("examples/ready", "low", "exit-code=0\nstatus=clean\n"),
+    for (rel, sev, gate, step, want) in [
+        (
+            "examples/ready",
+            "low",
+            "true",
+            0,
+            "exit-code=0\nstatus=clean\n",
+        ),
+        // Default gate: the not-ready example fails the step.
         (
             "examples/not-ready",
             "low",
+            "true",
+            1,
+            "exit-code=1\nstatus=findings\n",
+        ),
+        (
+            "examples/not-ready",
+            "low",
+            "false",
+            0,
             "exit-code=1\nstatus=findings\n",
         ),
         (
             "tests/fixtures/storage_muxed_key",
             "high",
+            "true",
+            0,
             "exit-code=0\nstatus=clean\n",
         ),
         (
             ".github/actions/upgrade-radar/fixtures/error",
             "low",
+            "false",
+            2,
             "exit-code=2\nstatus=error\n",
         ),
     ] {
-        let (_, outputs, _) = run_action(rel, sev, bin(), root);
-        assert_eq!(outputs, want, "{rel}");
+        let (code, outputs, _) = run_action_gate(rel, sev, gate, bin(), root);
+        assert_eq!((code, outputs.as_str()), (step, want), "{rel} {gate}");
     }
 }
 
@@ -127,6 +167,18 @@ fn action_fails_closed_on_bad_input_and_missing_binary() {
         assert_eq!(code, 2, "{path:?} {sev:?}");
         assert!(outputs.contains("status=error"), "{outputs}");
         assert!(!outputs.contains("clean"), "{outputs}");
+    }
+    // fail-on-findings is exactly true/false; anything else fails
+    // closed before any scan, even on a clean project.
+    for gate in [
+        "", "True", "FALSE", "yes", "no", "0", "1", " true", "false ",
+    ] {
+        let (code, outputs, _) = run_action_gate(dir.to_str().unwrap(), "low", gate, bin(), &dir);
+        assert_eq!(
+            (code, outputs.as_str()),
+            (2, "exit-code=2\nstatus=error\n"),
+            "{gate:?}"
+        );
     }
     // A binary that dies with an unexpected code is an error, not clean.
     let fake = dir.join("fake.sh");
@@ -152,7 +204,7 @@ fn action_passes_hostile_paths_literally() {
         let (code, outputs, _) = run_action(dir.to_str().unwrap(), "low", bin(), &base);
         assert_eq!(
             (code, outputs.as_str()),
-            (0, "exit-code=1\nstatus=findings\n"),
+            (1, "exit-code=1\nstatus=findings\n"),
             "{name:?}"
         );
     }
@@ -166,6 +218,6 @@ fn action_passes_hostile_paths_literally() {
     let (code, outputs, _) = run_action("-dash", "low", bin(), &base);
     assert_eq!(
         (code, outputs.as_str()),
-        (0, "exit-code=1\nstatus=findings\n")
+        (1, "exit-code=1\nstatus=findings\n")
     );
 }
