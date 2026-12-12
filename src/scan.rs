@@ -844,6 +844,13 @@ mod tests {
         assert!(!is_ignored(&rules, "src/root-only.rs", false));
         assert!(is_ignored(&rules, "build-out/a/b.rs", false));
         assert!(!is_ignored(&rules, "src/main.rs", false));
+        // Same matcher as config suppression: `**/foo.rs` must not
+        // ignore the sibling name `xfoo.rs` at any depth.
+        let globstar = parse_gitignore("", "**/foo.rs\n").unwrap();
+        assert!(is_ignored(&globstar, "foo.rs", false));
+        assert!(is_ignored(&globstar, "a/b/foo.rs", false));
+        assert!(!is_ignored(&globstar, "xfoo.rs", false));
+        assert!(!is_ignored(&globstar, "a/xfoo.rs", false));
         let nested = parse_gitignore("sub", "secret.rs\n").unwrap();
         assert!(is_ignored(&nested, "sub/secret.rs", false));
         assert!(!is_ignored(&nested, "other/secret.rs", false));
