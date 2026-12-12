@@ -104,7 +104,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check Protocol 30 upgrade readiness
-        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@main
+        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@445da22609c483210b29aa22735e433f7fd11f6e
         with:
           path: .
           min-severity: medium

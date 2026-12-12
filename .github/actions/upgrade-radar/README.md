@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check six Protocol 30 patterns
         id: radar
-        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@main
+        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@445da22609c483210b29aa22735e433f7fd11f6e
         with:
           path: .
           min-severity: medium
@@ -27,7 +27,9 @@ jobs:
 
 No release tag contains this Action yet, so the examples pin a full,
 immutable commit SHA instead of a moving ref such as a branch name; update
-the pin deliberately after reviewing the change. Publishing to the GitHub
+the pin deliberately after reviewing the change. The pinned commit is the
+fail-on-findings fix itself, i.e. the commit immediately before the one that
+recorded this pin, so it contains the exact Action behaviour described here. Publishing to the GitHub
 Marketplace is a separate decision and out of scope.
 
 ## Inputs
@@ -69,7 +71,7 @@ do not mask it with a broad `continue-on-error`):
 
 ```yaml
       - id: radar
-        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@main
+        uses: UprarLabs/stellar-upgrade-radar/.github/actions/upgrade-radar@445da22609c483210b29aa22735e433f7fd11f6e
         with:
           fail-on-findings: false
       - name: Gate on findings
