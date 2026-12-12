@@ -281,6 +281,18 @@ impl FileCtx {
             v.push(msg);
         }
     }
+    /// A relevant declaration is present but in a form the scanner does
+    /// not model (unsupported constraint/specifier, unintelligible SDK
+    /// declaration). Protects the baseline and becomes a report error
+    /// (CLI exit 2): never a silent skip and never presented as clean.
+    pub(crate) fn mark_unsupported_error(&self, why: &str) {
+        self.mark_baseline_protected();
+        let msg = format!("{}: {why}; its assessment is incomplete", self.rel_path);
+        let mut v = self.assessment_errors.borrow_mut();
+        if !v.contains(&msg) {
+            v.push(msg);
+        }
+    }
     /// A consulted companion was refused, malformed, or wrong-shape.
     /// Protects the baseline and errors the report: a result that may
     /// depend on it is never presented as clean. Genuinely absent
@@ -914,6 +926,13 @@ mod tests {
         assert!(!is_ignored(&rules, "src/root-only.rs", false));
         assert!(is_ignored(&rules, "build-out/a/b.rs", false));
         assert!(!is_ignored(&rules, "src/main.rs", false));
+        // Same matcher as config suppression: `**/foo.rs` must not
+        // ignore the sibling name `xfoo.rs` at any depth.
+        let globstar = parse_gitignore("", "**/foo.rs\n").unwrap();
+        assert!(is_ignored(&globstar, "foo.rs", false));
+        assert!(is_ignored(&globstar, "a/b/foo.rs", false));
+        assert!(!is_ignored(&globstar, "xfoo.rs", false));
+        assert!(!is_ignored(&globstar, "a/xfoo.rs", false));
         let nested = parse_gitignore("sub", "secret.rs\n").unwrap();
         assert!(is_ignored(&nested, "sub/secret.rs", false));
         assert!(!is_ignored(&nested, "other/secret.rs", false));
