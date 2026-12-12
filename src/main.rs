@@ -117,6 +117,7 @@ fn run_check(
     let opts = ScanOptions {
         config: config.as_ref(),
         baseline: baseline.as_ref(),
+        ..ScanOptions::default()
     };
     let report = analyze_with(root, min_severity, &opts);
 
