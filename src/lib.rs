@@ -1,10 +1,22 @@
-//! stellar-upgrade-radar — evidence-driven static analysis for Stellar
-//! protocol upgrade compatibility and application readiness.
+//! stellar-upgrade-radar — a narrow, evidence-bounded static linter for
+//! six named Stellar Protocol 30 source-code and dependency patterns:
+//! literal strkey allowlists, selected SDK/XDR dependency versions,
+//! brace-delimited `StellarValue` arm enumeration, whole-second close-time
+//! candidates, plain-`Address` contract parameters, and one same-line
+//! `MuxedAddress` storage-key shape. It is not a general Protocol 30
+//! compatibility or application-readiness verdict.
 //!
 //! Public API:
 //! - [`analyze`] runs the full rule set over a directory or a single file
 //!   and returns a [`Report`].
 //! - [`report`], [`rules`], [`scan`], [`sources`] are exposed for tests.
+//!
+//! The CLI's baseline guarantees (one root snapshot, refresh eligibility,
+//! deferred baseline errors, exit codes) are CLI behaviour, not library
+//! invariants: direct callers of [`analyze`]/[`analyze_with_metadata`],
+//! `scan::collect_files`/`scan_tree`, and `baseline::Baseline::write`
+//! can bypass them and must apply their own checks (see
+//! `docs/SUPPRESSION-BASELINE.md`).
 
 pub mod baseline;
 pub mod config;
