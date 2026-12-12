@@ -96,7 +96,9 @@ fn is_skipped_dir(name: &str) -> bool {
 
 /// Tool-owned files that are never scanned (see `collect_files`).
 fn is_skipped_file(name: &str) -> bool {
-    name == crate::baseline::BASELINE_FILENAME || name == crate::config::CONFIG_FILENAME
+    name == crate::baseline::BASELINE_FILENAME
+        || name == crate::config::CONFIG_FILENAME
+        || crate::baseline::is_baseline_temp_name(name)
 }
 
 /// A NUL byte in the first 8 KiB marks the file as binary and it is not scanned.

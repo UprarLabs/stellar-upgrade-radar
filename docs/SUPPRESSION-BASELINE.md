@@ -67,9 +67,32 @@ the baseline). A malformed baseline file, or a version this binary does
 not understand, fails the run with exit code 2; delete the file and
 re-record to recover.
 
+A write goes through a temp file created exclusively (`create_new`) in the
+baseline directory — a pre-existing temp path, symlink or not, is never
+opened or truncated, the next candidate name is tried instead — then
+renamed over the baseline. An existing destination must be a regular
+file — symlinks and non-regular objects are refused, and a stat error is
+an error, not an absence — and on Unix the temp file's device/inode is
+re-checked just before the rename, aborting if the path was replaced
+during the write. Any failure before the rename leaves the existing
+baseline in place; a directory-sync failure after it reports that the
+baseline was already replaced. Remaining limits: this is not race-free
+and does not claim complete protection against concurrent directory
+writers — the identity check, cleanup's check-then-unlink, and the rename
+are separate operations with no conditional rename or unlink in std, so
+rewriting the directory in the remaining windows (TOCTOU, including inode
+reuse) is not excluded, only narrowed. Hard links are indistinguishable
+from regular files by path, there is no inter-process lock, non-Unix
+performs no identity validation, and crash durability is not claimed.
+Only a genuinely absent baseline (`NotFound`) is treated as absent;
+permission, not-a-directory, symlink, non-regular, and malformed
+baselines are explicit errors.
+
 The scanner never scans its own files: `.upgrade-radar.toml` and
-`.upgrade-radar.baseline.json` are skipped during the walk, so the
-baseline's embedded snippets can never be re-flagged as new findings.
+`.upgrade-radar.baseline.json` are skipped during the walk, as are orphan
+baseline temp files matching the exact reserved-name pattern (never
+deleted; a name alone cannot prove ownership), so the baseline's
+embedded snippets can never be re-flagged as new findings.
 
 ## Report shape
 
