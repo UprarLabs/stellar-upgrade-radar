@@ -281,6 +281,18 @@ impl FileCtx {
             v.push(msg);
         }
     }
+    /// A relevant declaration is present but in a form the scanner does
+    /// not model (unsupported constraint/specifier, unintelligible SDK
+    /// declaration). Protects the baseline and becomes a report error
+    /// (CLI exit 2): never a silent skip and never presented as clean.
+    pub(crate) fn mark_unsupported_error(&self, why: &str) {
+        self.mark_baseline_protected();
+        let msg = format!("{}: {why}; its assessment is incomplete", self.rel_path);
+        let mut v = self.assessment_errors.borrow_mut();
+        if !v.contains(&msg) {
+            v.push(msg);
+        }
+    }
     /// A consulted companion was refused, malformed, or wrong-shape.
     /// Protects the baseline and errors the report: a result that may
     /// depend on it is never presented as clean. Genuinely absent
