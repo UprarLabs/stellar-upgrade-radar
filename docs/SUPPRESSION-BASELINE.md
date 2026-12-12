@@ -97,12 +97,12 @@ embedded snippets can never be re-flagged as new findings.
 ## Report shape
 
 Suppressed findings appear in the JSON report as an optional `suppressed`
-array (schema version 1.1; see `docs/REPORT-SCHEMA.md` and
+array (added in schema 1.1, still present in 1.2; see `docs/REPORT-SCHEMA.md` and
 `docs/report.schema.json`):
 
 ```json
 {
-  "schema_version": "1.1",
+  "schema_version": "1.2",
   "findings": [],
   "suppressed": [
     {
