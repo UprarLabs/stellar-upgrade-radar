@@ -15,10 +15,10 @@
 //!
 //! Detection is deliberately local: only a storage call on the same line whose
 //! key argument is a parameter explicitly typed `MuxedAddress` is reported as
-//! `static`. A parameter typed `Address` may or may not carry a W address at
-//! runtime — static analysis cannot know — so it is a `manual_review`
-//! candidate, never a defect claim. Values explicitly converted to a non-muxed
-//! `Address` before the call are not reported.
+//! `static`. A parameter typed plain `Address` is never reported: under
+//! CAP-84 a muxed contract address is rejected before it can become a plain
+//! `Address` (see SUR-1005), so claiming one might reach a storage key would
+//! contradict the protocol model.
 //!
 //! Out of scope: data-flow across functions or files, nested tuples,
 //! `Vec<MuxedAddress>` keys, and dynamically chosen storage types.
@@ -52,74 +52,52 @@ impl Rule for MuxedStorageKeyRule {
         "CAP-84"
     }
     fn limitations(&self) -> Option<&'static str> {
-        Some("Same-line detection only: the key argument must be named directly in the storage call. A `MuxedAddress` reached through a helper, a cross-function/data-flow path, a nested tuple, a `Vec<MuxedAddress>`, or a dynamically chosen storage type is not detected. A plain `Address` key is reported only as manual review because static analysis cannot prove the runtime value carries a muxed id. Conversions to a non-muxed address before the call are not flagged.")
+        Some("Rust, same-line, bare-identifier keys only, scoped to the declaring function; comments blanked. A plain Address key is never flagged (CAP-84 rejects muxed contract addresses before they can become a plain Address). Multiline chains, DataKey::Balance(who), tuples/vectors, helpers, extend_ttl and cross-function flow are not detected.")
     }
 
     fn scan(&self, ctx: &FileCtx) -> Vec<Finding> {
-        if !ctx.content.contains("env.storage()") && !ctx.content.contains(".storage()") {
+        if !ctx.is_rust() {
             return Vec::new();
         }
-        let muxed: Vec<String> = typed_params(&ctx.content, "MuxedAddress");
-        let plain: Vec<String> = typed_params(&ctx.content, "Address");
-        if muxed.is_empty() && plain.is_empty() {
+        let code = ctx.code_lines();
+        if !code.iter().any(|l| l.contains(".storage()")) {
             return Vec::new();
         }
-
+        // A plain `Address` can never carry a muxed contract address:
+        // CAP-84 / SUR-1005's model is that it is rejected on the way in.
+        // Only an explicitly `MuxedAddress`-typed key is evidence, and only
+        // within the function that declares it (a same-named plain
+        // parameter in another function is not the same value).
         let mut out = Vec::new();
-        for (i, line) in ctx.lines.iter().enumerate() {
+        let mut muxed: Vec<String> = Vec::new();
+        let mut in_signature = false;
+        for (i, line) in code.iter().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("fn ") || t.contains(" fn ") || t.starts_with("pub fn ") {
+                muxed.clear();
+                in_signature = true;
+            }
+            if in_signature {
+                muxed.extend(typed_params(line, "MuxedAddress"));
+                if line.contains('{') || line.trim_end().ends_with(';') {
+                    in_signature = false;
+                }
+            }
             let Some(call) = storage_call(line) else {
                 continue;
             };
-            let op = call.op;
             let Some(key) = call.key else { continue };
-
             if muxed.contains(&key) {
                 out.push(
-                    Finding::new(
-                        self.id(),
-                        self.title(),
-                        Severity::Medium,
-                        Confidence::High,
-                        Kind::Static,
-                        &ctx.rel_path,
-                    )
-                    .location(i + 1, None, Some(line))
-                    .explanation(&format!(
-                        "`{key}` is a `MuxedAddress` used as the key of `{op}`. CAP-84 prohibits a muxed contract address in a contract data key: the Soroban host produces an error if SC_ADDRESS_TYPE_MUXED_CONTRACT appears in a key SCVal, including nested containers and instance storage."
-                    ))
-                    .sources(&[
-                        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0084.md",
-                    ])
-                    .recommendation(
-                        "Store the underlying non-muxed contract address instead (decompose the muxed address into its base address and id, and use the base address as the key).",
-                    )
-                    .limitations(
-                        "Static evidence: the parameter type is explicitly `MuxedAddress`.",
-                    ),
-                );
-            } else if plain.contains(&key) && !converted_to_plain(&ctx.content, &key) {
-                out.push(
-                    Finding::new(
-                        self.id(),
-                        self.title(),
-                        Severity::Low,
-                        Confidence::Low,
-                        Kind::ManualReview,
-                        &ctx.rel_path,
-                    )
-                    .location(i + 1, None, Some(line))
-                    .explanation(&format!(
-                        "`{key}` is typed `Address` and used as the key of `{op}`. If a muxed contract (W) address can reach this key, the Soroban host errors per CAP-84. Static analysis cannot tell whether the runtime value carries a muxed id, so confirm manually."
-                    ))
-                    .sources(&[
-                        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0084.md",
-                    ])
-                    .recommendation(
-                        "Confirm the key can never hold a muxed contract address; otherwise store the base (non-muxed) contract address.",
-                    )
-                    .limitations(
-                        "Manual review: a plain `Address` key may or may not carry a muxed id at runtime.",
-                    ),
+                    Finding::new(self.id(), self.title(), Severity::Medium, Confidence::High, Kind::Static, &ctx.rel_path)
+                        .location(i + 1, None, ctx.lines.get(i).map(|s| s.as_str()))
+                        .explanation(&format!(
+                            "`{key}` is a `MuxedAddress` used as the key of `{}`. CAP-84 prohibits a muxed contract address in a contract data key: the Soroban host produces an error if SC_ADDRESS_TYPE_MUXED_CONTRACT appears in a key SCVal, including nested containers and instance storage.",
+                            call.op
+                        ))
+                        .sources(&["https://github.com/stellar/stellar-protocol/blob/master/core/cap-0084.md"])
+                        .recommendation("Store the underlying non-muxed contract address instead (decompose the muxed address into its base address and id, and use the base address as the key).")
+                        .limitations("Static evidence: the parameter type is explicitly `MuxedAddress` in this function."),
                 );
             }
         }
@@ -160,7 +138,28 @@ fn storage_call(line: &str) -> Option<StorageCall> {
     // (or `name`), and must be a bare identifier so we do not guess about
     // expressions, tuples, or vectors.
     let after = &rest[rest.find(&format!(".{op}("))? + op.len() + 2..];
-    let first = after.split(',').next()?.trim_start_matches('&').trim();
+    // Arguments up to this call's closing paren, so a single-argument
+    // `get(&who)` is not read as `&who);`. First top-level comma ends key.
+    let mut depth = 1i32;
+    let mut end = after.len();
+    let mut comma = None;
+    for (i, c) in after.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = i;
+                    break;
+                }
+            }
+            ',' if depth == 1 && comma.is_none() => comma = Some(i),
+            _ => {}
+        }
+    }
+    let first = after[..comma.unwrap_or(end).min(end)]
+        .trim_start_matches('&')
+        .trim();
     let key: String = first
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -180,7 +179,13 @@ fn storage_call(line: &str) -> Option<StorageCall> {
 
 /// Parameter names declared with the given type, e.g. `who: MuxedAddress`.
 fn typed_params(content: &str, ty: &str) -> Vec<String> {
-    let needle = format!(": {ty}");
+    let mut all = typed_params_needle(content, &format!(": {ty}"));
+    all.extend(typed_params_needle(content, &format!(":{ty}")));
+    all
+}
+
+fn typed_params_needle(content: &str, needle: &str) -> Vec<String> {
+    let needle = needle.to_string();
     let mut out = Vec::new();
     for line in content.lines() {
         let mut rest = line;
@@ -200,20 +205,6 @@ fn typed_params(content: &str, ty: &str) -> Vec<String> {
         }
     }
     out
-}
-
-/// True when the file demonstrates an explicit conversion of `name` to a
-/// non-muxed address before storage (e.g. `.to_address()`, `.address()`,
-/// `.base_address()`), in which case the key is no longer a muxed address.
-fn converted_to_plain(content: &str, name: &str) -> bool {
-    [
-        format!("{name}.to_address()"),
-        format!("{name}.address()"),
-        format!("{name}.base_address()"),
-        format!("{name}.underlying()"),
-    ]
-    .iter()
-    .any(|pat| content.replace(' ', "").contains(&pat.replace(' ', "")))
 }
 
 #[cfg(test)]
@@ -248,16 +239,27 @@ mod tests {
     }
 
     #[test]
-    fn plain_address_key_is_manual_review_not_static() {
+    fn plain_address_key_is_never_flagged() {
+        // Pre-audit this emitted Low/manual-review on the theory a W address
+        // might reach the key; CAP-84 says a plain Address rejects it first.
         let src = "pub fn set(env: Env, who: Address) {\n    env.storage().persistent().set(&who, &1u32);\n}\n";
-        let f = MuxedStorageKeyRule.scan(&ctx("lib.rs", src));
-        assert_eq!(f.len(), 1);
-        assert_eq!(f[0].kind, Kind::ManualReview);
-        assert_eq!(f[0].severity, Severity::Low);
-        assert!(
-            !f[0].explanation.contains("host produces an error if"),
-            "must not assert a defect for a plain Address"
+        assert!(MuxedStorageKeyRule.scan(&ctx("lib.rs", src)).is_empty());
+    }
+
+    #[test]
+    fn same_named_plain_param_in_another_fn_does_not_fire() {
+        let src = concat!(
+            "pub fn a(env: Env, who: MuxedAddress) { let _ = who; }\n",
+            "pub fn b(env: Env, who: Address) {\n",
+            "    env.storage().persistent().set(&who, &1u32);\n}\n"
         );
+        assert!(MuxedStorageKeyRule.scan(&ctx("lib.rs", src)).is_empty());
+    }
+
+    #[test]
+    fn commented_storage_call_does_not_fire() {
+        let src = "pub fn set(env: Env, who: MuxedAddress) {\n    // env.storage().persistent().set(&who, &1u32);\n}\n";
+        assert!(MuxedStorageKeyRule.scan(&ctx("lib.rs", src)).is_empty());
     }
 
     #[test]
@@ -298,5 +300,28 @@ mod tests {
             1,
             "one storage usage must yield one finding: {f:?}"
         );
+    }
+
+    #[test]
+    fn single_argument_get_has_remove_are_detected() {
+        for op in ["get", "has", "remove"] {
+            let src = format!("pub fn f(env: Env, who: MuxedAddress) {{\n    env.storage().persistent().{op}(&who);\n}}\n");
+            assert_eq!(
+                MuxedStorageKeyRule.scan(&ctx("lib.rs", &src)).len(),
+                1,
+                "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn irrelevant_get_is_not_a_finding() {
+        for src in [
+            "pub fn f(env: Env, who: Address) {\n    env.storage().persistent().get(&who);\n}\n",
+            "pub fn f(env: Env, who: MuxedAddress) {\n    let _ = env.storage(); map.get(&who);\n}\n",
+            "pub fn f(env: Env, who: MuxedAddress) {\n    env.storage().persistent().get(&DataKey::Balance(who));\n}\n",
+        ] {
+            assert!(MuxedStorageKeyRule.scan(&ctx("lib.rs", src)).is_empty(), "{src}");
+        }
     }
 }

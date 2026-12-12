@@ -41,11 +41,15 @@ impl Rule for XdrHeaderRule {
         "CAP-88"
     }
     fn limitations(&self) -> Option<&'static str> {
-        Some("Detects named-arm and numeric-discriminant enumeration only, within match/switch blocks whose opening brace is on the keyword line. Arm identity is read from the arm pattern (left of `=>`, or a `case` label), so a stellar-value name inside a string literal or a trailing comment cannot change the verdict, and a non-StellarValue match is not flagged. Arms must place the arm name and `=>` on the same line (multiline arms are missed), and a numeric `case` arm sharing the `match`/`switch` keyword line is missed (named arms with `=>` on that line are detected). Brace counting does not strip string/char literals, so braces inside literals can mis-track nesting. Generated bindings, macro-driven or opaque library decoders, and arms whose `_MS` handling lives in a called helper are out of scope; confirm those by manual review.")
+        Some("Source code only; comments are blanked and arm identity is read from the pattern. Per brace-delimited match/switch block: both CAP-88 arms are required, named or numeric (3/4, only when the header/signature identifies a StellarValue). A non-panicking wildcard/default or numeric-only evidence is Low/manual-review, never High. Multiline arms, Python match, macro-driven or opaque library decoders, and _MS handling in a called helper are out of scope.")
     }
 
     fn scan(&self, ctx: &FileCtx) -> Vec<Finding> {
-        let lower = ctx.content.to_lowercase();
+        if !ctx.is_code() {
+            return Vec::new();
+        }
+        let code = ctx.code_lines();
+        let lower = code.join("\n").to_lowercase();
         if !references_ledger_value(&lower) {
             return Vec::new();
         }
@@ -54,124 +58,239 @@ impl Rule for XdrHeaderRule {
         let mut depth: i32 = 0;
         let mut blocks: Vec<Block> = Vec::new();
 
-        for (i, line) in ctx.lines.iter().enumerate() {
+        for (i, line) in code.iter().enumerate() {
             let ln = i + 1;
-            let local = line.to_lowercase();
-            let opens = line.matches('{').count() as i32;
-            let closes = line.matches('}').count() as i32;
+            let blanked = crate::scan::blank_strings(line, ctx.is_rust());
+            let local = blanked.to_lowercase();
+            let opens = blanked.matches('{').count() as i32;
+            let closes = blanked.matches('}').count() as i32;
 
             if (local.contains("match ") || local.contains("switch")) && opens > 0 {
+                // Subject context: header plus two preceding code lines (the
+                // enclosing signature). Numeric arms are only read when this
+                // identifies a StellarValue; a `LedgerHeader` mention
+                // elsewhere in the file makes no switch a decoder.
+                let mut subject = String::new();
+                for l in code.iter().skip(i.saturating_sub(2)).take(3) {
+                    subject.push_str(&crate::scan::blank_strings(l, ctx.is_rust()));
+                    subject.push(' ');
+                }
                 blocks.push(Block {
                     start_depth: depth,
                     arms: Vec::new(),
+                    subject: normalize(&subject),
                 });
             }
 
             if let Some(block) = blocks.last_mut() {
                 if is_arm_line(line) {
-                    // Classify from the arm *pattern* (left of `=>`, or a `case`
-                    // label) so an `_MS` mention or a stellar-value name inside a
-                    // string literal or a trailing comment does not change the
-                    // verdict, and so a non-StellarValue match is not flagged.
-                    let pat = arm_pattern(line).to_lowercase();
-                    let ms = mentions_ms_arm(&pat);
-                    let named = line_mentions_named_arm(&pat);
-                    let numeric = !ms
-                        && !named
-                        && line.trim_start().starts_with("case ")
-                        && line.contains(':');
+                    let pat = arm_pattern(line);
+                    let norm = normalize(pat);
+                    let signed_ms = norm.contains("stellarvaluesignedms");
+                    let empty_ms = norm.contains("stellarvalueemptytxsetms");
+                    let without_ms = norm
+                        .replace("stellarvaluesignedms", "")
+                        .replace("stellarvalueemptytxsetms", "");
+                    let named_pre = without_ms.contains("stellarvaluesigned")
+                        || without_ms.contains("stellarvalueemptytxset")
+                        || without_ms.contains("stellarvaluebasic");
+                    let t = pat.trim();
+                    let wildcard = t == "_"
+                        || t.starts_with("_ ")
+                        || t.starts_with("_@")
+                        || t == "default"
+                        || t.starts_with("default:");
+                    // A JS/Go `default:` body usually sits on the next lines.
+                    // Comments are already blanked; blank string contents
+                    // too, then require a real call/macro/keyword token.
+                    let body: String = code
+                        .iter()
+                        .skip(i)
+                        .take(3)
+                        .map(|l| crate::scan::blank_strings(l, ctx.is_rust()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                    let panic = is_panic_body(&body);
                     block.arms.push(Arm {
                         line_no: ln,
-                        text: line.clone(),
-                        is_ms: ms,
-                        is_named_pre: !ms && named,
-                        is_numeric: numeric,
+                        text: ctx.lines.get(i).cloned().unwrap_or_default(),
+                        signed_ms,
+                        empty_ms,
+                        named_pre,
+                        numerics: numeric_arms(pat),
+                        wildcard,
+                        panic_wildcard: wildcard && panic,
                     });
                 }
             }
 
             depth += opens - closes;
-
-            while let Some(block) = blocks.last() {
-                if depth > block.start_depth {
-                    break;
-                }
+            while blocks.last().is_some_and(|b| depth <= b.start_depth) {
                 let block = blocks.pop().unwrap();
-                // A block that already handles an _MS arm is considered updated.
-                if block.arms.iter().any(|a| a.is_ms) {
-                    continue;
-                }
-                for arm in &block.arms {
-                    if arm.is_named_pre {
-                        out.push(
-                            Finding::new(self.id(), self.title(), self.severity(), Confidence::Medium, Kind::Static, &ctx.rel_path)
-                                .location(arm.line_no, None, Some(&arm.text))
-                                .explanation("This match block enumerates StellarValue type arms without the CAP-88 millisecond variants (STELLAR_VALUE_SIGNED_MS / EMPTY_TX_SET_MS). XDR decoding fails on unknown union arms, so Protocol 30 ledgers may fail to decode here.")
-                                .sources(&["https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md", "https://stellar.org/blog/developers/bell-protocol-30-upgrade-guide"])
-                                .recommendation("Update to the Protocol 30 XDR and handle the _MS arms as equivalents of the whole-second arms.")
-                                .limitations("Detects named-arm enumeration within a brace-delimited block; see rule limitations."),
-                        );
-                    } else if arm.is_numeric {
-                        out.push(
-                            Finding::new(self.id(), self.title(), self.severity(), Confidence::Low, Kind::ManualReview, &ctx.rel_path)
-                                .location(arm.line_no, None, Some(&arm.text))
-                                .explanation("Numeric discriminant match near ledger-value decoding. Confirm arms 3 (STELLAR_VALUE_SIGNED_MS) and 4 (STELLAR_VALUE_EMPTY_TX_SET_MS) are handled, or decoding will fail on Protocol 30 ledgers.")
-                                .sources(&["https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md"])
-                                .recommendation("Add explicit handling for discriminants 3 and 4, or switch to named arms.")
-                                .limitations("Manual review: arm identity is not statically resolvable."),
-                        );
-                    }
-                }
+                out.extend(self.evaluate(ctx, &block));
             }
         }
-
-        // Any block still open at EOF (malformed/truncated) is reported for its
-        // legacy pre-MS arms so analysis is honest about incomplete input.
         for block in &blocks {
-            if block.arms.iter().any(|a| a.is_ms) {
-                continue;
-            }
-            for arm in &block.arms {
-                if arm.is_named_pre {
-                    out.push(
-                        Finding::new(self.id(), self.title(), self.severity(), Confidence::Medium, Kind::Static, &ctx.rel_path)
-                            .location(arm.line_no, None, Some(&arm.text))
-                            .explanation("This match block enumerates StellarValue type arms without the CAP-88 millisecond variants (STELLAR_VALUE_SIGNED_MS / EMPTY_TX_SET_MS).")
-                            .sources(&["https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md"])
-                            .recommendation("Update to the Protocol 30 XDR and handle the _MS arms.")
-                            .limitations("Block appears unterminated in this source slice; confirmed by manual review."),
-                    );
-                }
-            }
+            out.extend(self.evaluate(ctx, block));
         }
         out
+    }
+}
+
+impl XdrHeaderRule {
+    fn evaluate(&self, ctx: &FileCtx, block: &Block) -> Vec<Finding> {
+        let numerics: std::collections::BTreeSet<u32> =
+            block.arms.iter().flat_map(|a| a.numerics.clone()).collect();
+        let named = block
+            .arms
+            .iter()
+            .any(|a| a.named_pre || a.signed_ms || a.empty_ms);
+        let subject_known = block.subject.contains("stellarvalue");
+        if !named && !(subject_known && !numerics.is_empty()) {
+            return Vec::new();
+        }
+        let signed_ms = block.arms.iter().any(|a| a.signed_ms) || numerics.contains(&3);
+        let empty_ms = block.arms.iter().any(|a| a.empty_ms) || numerics.contains(&4);
+        if signed_ms && empty_ms {
+            return Vec::new();
+        }
+        let pre: Vec<&Arm> = block.arms.iter().filter(|a| a.named_pre).collect();
+        let wildcard = block.arms.iter().find(|a| a.wildcard);
+        let panic_wildcard = block.arms.iter().any(|a| a.panic_wildcard);
+        // A lone _MS arm with no pre-MS arm and no wildcard is a filter, not
+        // evidence of an enumerating decoder.
+        let is_decoder = !pre.is_empty() || numerics.iter().any(|n| *n <= 2) || wildcard.is_some();
+        if !is_decoder {
+            return Vec::new();
+        }
+        let missing = match (signed_ms, empty_ms) {
+            (false, false) => "STELLAR_VALUE_SIGNED_MS (3) and STELLAR_VALUE_EMPTY_TX_SET_MS (4)",
+            (false, true) => "STELLAR_VALUE_SIGNED_MS (3)",
+            _ => "STELLAR_VALUE_EMPTY_TX_SET_MS (4)",
+        };
+        let manual = |arm: &Arm, why: &str| {
+            Finding::new(
+                self.id(),
+                self.title(),
+                Severity::Low,
+                Confidence::Low,
+                Kind::ManualReview,
+                &ctx.rel_path,
+            )
+            .location(arm.line_no, None, Some(&arm.text))
+            .explanation(&format!(
+                "{why} Confirm {missing} is handled; XDR decoding fails on unknown union arms."
+            ))
+            .sources(&["https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md"])
+            .recommendation(
+                "Handle both CAP-88 millisecond arms explicitly, or switch to named arms.",
+            )
+            .limitations("Manual review: arm handling is not statically resolvable here.")
+        };
+        if let Some(w) = wildcard.filter(|_| !panic_wildcard) {
+            // A non-panicking wildcard/default may already absorb the new
+            // arms; that is uncertain, never a High defect claim.
+            return vec![manual(
+                w,
+                "This StellarValue block relies on a wildcard/default arm for at least one CAP-88 millisecond variant.",
+            )];
+        }
+        if !named {
+            let arm = block.arms.iter().find(|a| !a.numerics.is_empty()).unwrap();
+            return vec![manual(
+                arm,
+                "Numeric discriminant match over a StellarValue does not enumerate both CAP-88 arms.",
+            )];
+        }
+        let anchors: Vec<&Arm> = if pre.is_empty() {
+            // One _MS arm plus a panicking wildcard: the other _MS arm
+            // demonstrably reaches the panic.
+            block.arms.iter().filter(|a| a.panic_wildcard).collect()
+        } else {
+            pre
+        };
+        anchors
+            .into_iter()
+            .map(|arm| {
+                Finding::new(self.id(), self.title(), self.severity(), Confidence::Medium, Kind::Static, &ctx.rel_path)
+                    .location(arm.line_no, None, Some(&arm.text))
+                    .explanation(&format!("This match block enumerates StellarValue type arms without {missing}. XDR decoding fails on unknown union arms, so Protocol 30 ledgers may fail to decode here."))
+                    .sources(&["https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md", "https://stellar.org/blog/developers/bell-protocol-30-upgrade-guide"])
+                    .recommendation("Update to the Protocol 30 XDR and handle both _MS arms as equivalents of the whole-second arms.")
+                    .limitations("Detects named-arm enumeration within a brace-delimited block; see rule limitations.")
+            })
+            .collect()
     }
 }
 
 struct Block {
     start_depth: i32,
     arms: Vec<Arm>,
+    subject: String,
 }
 
 struct Arm {
     line_no: usize,
     text: String,
-    is_ms: bool,
-    is_named_pre: bool,
-    is_numeric: bool,
+    signed_ms: bool,
+    empty_ms: bool,
+    named_pre: bool,
+    numerics: Vec<u32>,
+    wildcard: bool,
+    panic_wildcard: bool,
+}
+
+/// A panicking body: `throw`/`raise` as a standalone keyword, or
+/// panic/abort/fatal/todo/unimplemented/unreachable as a macro or call.
+/// Substrings of other identifiers (`panic_count`) never count; callers
+/// blank strings and comments first.
+fn is_panic_body(body: &str) -> bool {
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &body[start..i];
+            if matches!(word, "throw" | "raise") {
+                return true;
+            }
+            if matches!(
+                word,
+                "panic" | "abort" | "fatal" | "todo" | "unimplemented" | "unreachable"
+            ) {
+                let rest = body[i..].trim_start();
+                if rest.starts_with('!') || rest.starts_with('(') {
+                    return true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 fn is_arm_line(line: &str) -> bool {
-    line.contains("=>") || line.trim_start().starts_with("case ")
+    let t = line.trim_start();
+    line.contains("=>") || t.starts_with("case ") || t.starts_with("default:")
 }
 
 /// The arm pattern: the text before `=>` (Rust) or before `:` for a `case`
-/// label. Arm identity is read from the pattern, never from string literals or
-/// trailing comments elsewhere on the line.
+/// label. Arm identity is read from the pattern, never from string literals
+/// or trailing comments elsewhere on the line (comments are already blanked).
 fn arm_pattern(line: &str) -> &str {
     let t = line.trim();
     if let Some(pos) = t.find("=>") {
-        return t[..pos].trim();
+        // A single-line `match v { Arm => .. }` keeps the header before `{`.
+        let pat = &t[..pos];
+        return pat.rsplit('{').next().unwrap_or(pat).trim();
+    }
+    if t.starts_with("default:") {
+        return "default";
     }
     if let Some(rest) = t.strip_prefix("case ") {
         if let Some(c) = rest.find(':') {
@@ -181,27 +300,33 @@ fn arm_pattern(line: &str) -> &str {
     t
 }
 
+/// Lowercase with `_` removed, so `STELLAR_VALUE_SIGNED_MS`,
+/// `StellarValueSignedMs` and Go's `StellarValueTypeStellarValueSignedMs`
+/// all compare equal.
+fn normalize(s: &str) -> String {
+    s.to_lowercase().replace('_', "")
+}
+
+/// Numeric discriminants of a `case 3:` / `case 1, 2:` / `3 =>` / `0 | 1 =>`
+/// pattern. A pattern containing an identifier is not numeric.
+fn numeric_arms(pat: &str) -> Vec<u32> {
+    let t = pat.trim().strip_prefix("case ").unwrap_or(pat.trim());
+    if t.is_empty()
+        || !t
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '|' | ',' | ' ' | '\t'))
+    {
+        return Vec::new();
+    }
+    t.split(|c: char| !c.is_ascii_digit())
+        .filter(|x| !x.is_empty())
+        .filter_map(|x| x.parse().ok())
+        .collect()
+}
+
 fn references_ledger_value(lower: &str) -> bool {
-    lower.contains("stellarvalue")
-        || lower.contains("ledgerheader")
-        || lower.contains("ledgerclosemeta")
-}
-
-fn mentions_ms_arm(lower: &str) -> bool {
-    lower.contains("stellar_value_signed_ms")
-        || lower.contains("stellar_value_empty_tx_set_ms")
-        || lower.contains("stellarvaluesignedms")
-        || lower.contains("stellarvalueemptytxsetms")
-        || lower.contains("closetime_ms")
-        || lower.contains("timepointms")
-}
-
-fn line_mentions_named_arm(line: &str) -> bool {
-    let l = line.to_lowercase();
-    l.contains("stellar_value")
-        || l.contains("stellarvaluetype")
-        || l.contains("stellarvaluesigned")
-        || l.contains("stellarvalueemptytxset")
+    let n = normalize(lower);
+    n.contains("stellarvalue") || n.contains("ledgerheader") || n.contains("ledgerclosemeta")
 }
 
 #[cfg(test)]
@@ -226,7 +351,9 @@ mod tests {
 
     #[test]
     fn passes_when_ms_arms_present() {
-        let src = "fn f(t: StellarValueType) {\n    match t {\n        STELLAR_VALUE_SIGNED => a(),\n        STELLAR_VALUE_SIGNED_MS => a(),\n    }\n}\n";
+        // Both _MS arms are required (the pre-audit test had only SIGNED_MS
+        // and encoded the one-arm-suppresses-the-other defect).
+        let src = "fn f(t: StellarValueType) {\n    match t {\n        STELLAR_VALUE_SIGNED => a(),\n        STELLAR_VALUE_SIGNED_MS => a(),\n        STELLAR_VALUE_EMPTY_TX_SET_MS => a(),\n    }\n}\n";
         let f = XdrHeaderRule.scan(&ctx("x.rs", src));
         assert!(
             f.is_empty(),
@@ -354,5 +481,86 @@ mod tests {
         let f = XdrHeaderRule.scan(&ctx("x.rs", src));
         assert_eq!(f.len(), 1, "the arm pattern is the pre-MS variant: {f:?}");
         assert_eq!(f[0].kind, Kind::Static);
+    }
+
+    // ---- Regression tests ----
+
+    #[test]
+    fn numeric_3_and_4_are_recognized_as_updated() {
+        let src = "function f(v: StellarValue) {\n  switch (v.type) {\n    case 1: return a();\n    case 2: return b();\n    case 3: return a();\n    case 4: return b();\n  }\n}\n";
+        assert!(XdrHeaderRule.scan(&ctx("x.ts", src)).is_empty());
+    }
+
+    #[test]
+    fn numeric_missing_arms_are_low_manual_review() {
+        let src = "function f(v: StellarValue) {\n  switch (v.type) {\n    case 1: return a();\n    case 3: return a();\n  }\n}\n";
+        let f = XdrHeaderRule.scan(&ctx("x.ts", src));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].severity, Severity::Low);
+        assert_eq!(f[0].kind, Kind::ManualReview);
+        assert!(f[0].explanation.contains("EMPTY_TX_SET_MS"));
+    }
+
+    #[test]
+    fn unrelated_case_in_ledger_header_file_does_not_fire() {
+        let src = "type LedgerHeader struct{}\n\nfunc level(n int) int {\n  switch n {\n    case 1: return 1\n    case 2: return 2\n  }\n}\n";
+        assert!(XdrHeaderRule.scan(&ctx("x.go", src)).is_empty());
+    }
+
+    #[test]
+    fn one_ms_arm_plus_panic_wildcard_is_flagged() {
+        let src = "fn f(v: &StellarValueType) {\n    match v {\n        StellarValueType::StellarValueSignedMs => a(),\n        _ => panic!(\"unknown\"),\n    }\n}\n";
+        let f = XdrHeaderRule.scan(&ctx("x.rs", src));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].kind, Kind::Static);
+    }
+
+    #[test]
+    fn one_ms_arm_with_pre_arm_still_flags_missing_second() {
+        let src = "fn f(v: &StellarValueType) {\n    match v {\n        StellarValueType::StellarValueSigned => a(),\n        StellarValueType::StellarValueSignedMs => a(),\n    }\n}\n";
+        let f = XdrHeaderRule.scan(&ctx("x.rs", src));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].explanation.contains("EMPTY_TX_SET_MS"));
+    }
+
+    #[test]
+    fn non_panicking_wildcard_is_low_manual_review() {
+        let src = "fn f(v: &StellarValueType) {\n    match v {\n        StellarValueType::StellarValueSigned => a(),\n        _ => handle_other(v),\n    }\n}\n";
+        let f = XdrHeaderRule.scan(&ctx("x.rs", src));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].severity, Severity::Low);
+        assert_eq!(f[0].kind, Kind::ManualReview);
+    }
+
+    #[test]
+    fn markdown_decoder_never_fires() {
+        let src = "match v { StellarValueType::StellarValueSigned => a(), }\n";
+        assert!(XdrHeaderRule.scan(&ctx("x.md", src)).is_empty());
+    }
+
+    #[test]
+    fn panic_in_string_comment_or_identifier_is_not_a_panic_arm() {
+        for body in [
+            "log(\"panic\")",
+            "handle_other(v) // panic",
+            "panic_count(v)",
+        ] {
+            let src = format!("fn f(v: &StellarValueType) {{\n    match v {{\n        StellarValueType::StellarValueSigned => a(),\n        _ => {body},\n    }}\n}}\n");
+            let f = XdrHeaderRule.scan(&ctx("x.rs", &src));
+            assert_eq!(f.len(), 1, "{body}: {f:?}");
+            assert_eq!(f[0].severity, Severity::Low, "{body}");
+            assert_eq!(f[0].kind, Kind::ManualReview, "{body}");
+        }
+    }
+
+    #[test]
+    fn real_panic_wildcard_stays_high() {
+        let src = "fn f(v: &StellarValueType) {\n    match v {\n        StellarValueType::StellarValueSigned => a(),\n        _ => panic!(\"unknown\"),\n    }\n}\n";
+        let f = XdrHeaderRule.scan(&ctx("x.rs", src));
+        assert!(
+            f.iter()
+                .any(|x| x.severity == Severity::High && x.kind == Kind::Static),
+            "{f:?}"
+        );
     }
 }

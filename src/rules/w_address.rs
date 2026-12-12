@@ -48,31 +48,58 @@ impl Rule for WAddressRule {
         "CAP-84"
     }
     fn limitations(&self) -> Option<&'static str> {
-        Some("Context is derived from code only (string/comment contents ignored) and requires strkey/muxed/Soroban-address evidence, an allowlist-named binding, or a strkey-char array used in a validation predicate (`.contains`/`.iter`/`.any`/`.position`); a bare `address`/`prefix` substring in an unrelated identifier is not context. Char/string allowlists must be an array literal or an allowlist-named binding — an arbitrary short string is not an allowlist. Version-byte arrays require a strkey/muxed term in the same declaration. Validation delegated to a strkey library is not flagged (correctly, but also not verified). Dynamically built allowlists and a strkey-char array with no validation use or allowlist name are out of scope.")
+        Some("Source code only (prose/Markdown/JSON/text and generated reports are never scanned); comments are blanked first. Context is per array unit plus the two preceding code lines, not file-global: a provable strkey/muxed/SCAddress term in code is required, with >=3 unique non-W prefixes; matching characters, a predicate, or a generic allowlist name alone is ambiguous and not flagged (absence of a finding there is not proof the input is clean). Multi-character tokens (asset codes such as XLM) and duplicate characters do not count; account/signer-named validation is excluded because W is never an account or signer. Regex, startsWith, length, database and routing validation, dynamically built allowlists, and library-delegated validation are out of scope.")
     }
 
     fn scan(&self, ctx: &FileCtx) -> Vec<Finding> {
-        if !context_ok(ctx) {
+        // Code only: prose, Markdown, JSON/text data and generated reports
+        // quoting an allowlist are not address validation.
+        if !ctx.is_code() {
             return Vec::new();
         }
+        // Comments are blanked before anything is scanned, so a commented-out
+        // allowlist can neither fire nor create context.
+        let code = ctx.code_lines();
         let mut findings = Vec::new();
-        for (ln, unit) in array_units(&ctx.lines) {
-            // The snippet and column must refer to the same (trimmed) text so the
-            // reported location is accurate.
+        for (ln, unit) in array_units(&code) {
             let first = ctx
                 .lines
                 .get(ln - 1)
                 .map(|s| s.trim())
                 .unwrap_or("")
                 .to_string();
+            // Per-unit context: the unit plus the two preceding code lines
+            // (a signature/declaration header), with string contents blanked.
+            // A strkey term elsewhere in the file does not make an unrelated
+            // array an allowlist.
+            let mut context = String::new();
+            for l in code.iter().skip(ln.saturating_sub(3)).take(2.min(ln - 1)) {
+                context.push_str(l);
+                context.push(' ');
+            }
+            context.push_str(&unit);
+            let context = crate::scan::blank_strings(&context, ctx.is_rust()).to_lowercase();
+            // Account/signer-only validation legitimately excludes W (a
+            // muxed *contract* address is never an account or signer).
+            if context.contains("signer") || context.contains("account") {
+                continue;
+            }
+            // High requires provable Stellar context in code. Matching
+            // characters, a validation predicate, or a generic name such
+            // as PREFIXES/VALID_GRADES is ambiguous and never enough.
+            let strong = has_strong_context(&context);
 
-            // Strategy 1: char/string allowlist enumeration.
+            // Strategy 1: char/string allowlist enumeration. Unique
+            // characters only: `['G','G','G']` is not an enumeration, and
+            // multi-character tokens (asset codes such as "XLM") are not
+            // prefix characters.
             if let Some(found) = char_allowlist_chars(&unit) {
-                let non_w = found
+                let unique: std::collections::BTreeSet<char> = found.into_iter().collect();
+                let non_w = unique
                     .iter()
                     .filter(|c| STRKEY_NON_W_CHARS.contains(c))
                     .count();
-                if non_w >= 3 && !found.contains(&W_STRKEY_CHAR) {
+                if strong && non_w >= 3 && !unique.contains(&W_STRKEY_CHAR) {
                     findings.push(emit(
                         self,
                         &ctx.rel_path,
@@ -85,12 +112,12 @@ impl Rule for WAddressRule {
                 }
             }
 
-            // Strategy 2: version-byte allowlist (requires a strkey/muxed term).
-            let lower = unit.to_lowercase();
-            if (lower.contains("strkey") || lower.contains("muxed"))
+            // Strategy 2: version-byte allowlist (requires a strkey/muxed
+            // term in the unit context; unique bytes only).
+            if (context.contains("strkey") || context.contains("muxed"))
                 && (unit.contains("0x") || unit.contains("0X"))
             {
-                let bytes = hex_bytes(&unit);
+                let bytes: std::collections::BTreeSet<u32> = hex_bytes(&unit).into_iter().collect();
                 let non_w_b = bytes
                     .iter()
                     .filter(|b| STRKEY_NON_W_BYTES.contains(b))
@@ -130,37 +157,6 @@ fn has_strong_context(code: &str) -> bool {
     .any(|k| code.contains(k))
 }
 
-/// A file is in scope when it shows strong strkey/address evidence, or it declares
-/// an allowlist-named binding that actually holds strkey characters.
-fn context_ok(ctx: &FileCtx) -> bool {
-    let code = blank_strings(&strip_comments(&ctx.content)).to_lowercase();
-    has_strong_context(&code) || has_allowlist_use(ctx)
-}
-
-/// The file uses a strkey allowlist: either an allowlist-named binding holding
-/// strkey characters, or a strkey-char array used in a validation predicate.
-fn has_allowlist_use(ctx: &FileCtx) -> bool {
-    for (_, unit) in array_units(&ctx.lines) {
-        if let Some(name) = declaration_name(&unit) {
-            if is_allowlist_name(&name) && !quoted_prefix_chars(&unit).is_empty() {
-                return true;
-            }
-        }
-        let strkey_chars = quoted_prefix_chars(&unit)
-            .iter()
-            .filter(|c| STRKEY_NON_W_CHARS.contains(c))
-            .count();
-        if strkey_chars >= 1
-            && [".contains(", ".iter(", ".any(", ".position("]
-                .iter()
-                .any(|k| unit.contains(k))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_allowlist_name(name: &str) -> bool {
     let n = name.to_lowercase();
     ["strkey", "prefix", "allow", "muxed", "valid"]
@@ -172,7 +168,9 @@ fn is_allowlist_name(name: &str) -> bool {
 fn declaration_name(unit: &str) -> Option<String> {
     let t = unit.trim_start();
     let t = t.strip_prefix("pub ").unwrap_or(t);
-    for kw in ["const ", "static ", "let "] {
+    let t = t.strip_prefix("export ").unwrap_or(t);
+    let t = t.strip_prefix("pub ").unwrap_or(t);
+    for kw in ["const ", "static ", "let ", "var ", "val ", "final "] {
         if let Some(rest) = t.strip_prefix(kw) {
             let name: String = rest
                 .chars()
@@ -182,6 +180,18 @@ fn declaration_name(unit: &str) -> Option<String> {
                 return Some(name);
             }
         }
+    }
+    // Bare assignment (`STRKEY_PREFIXES = [...]`, `prefixes := [...]`).
+    let name: String = t
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    let rest = t[name.len()..].trim_start();
+    if !name.is_empty()
+        && (rest.starts_with('=') || rest.starts_with(":=") || rest.starts_with(':'))
+        && !rest.starts_with("==")
+    {
+        return Some(name);
     }
     None
 }
@@ -199,8 +209,7 @@ fn array_units(lines: &[String]) -> Vec<(usize, String)> {
         let line = &lines[i];
         let opens = line.matches('[').count();
         let closes = line.matches(']').count();
-        let has_quote = line.contains('\'') || line.contains('"');
-        if opens > closes && has_quote {
+        if opens > closes {
             let start = i;
             let mut acc = line.clone();
             let mut depth = opens as i32 - closes as i32;
@@ -226,7 +235,14 @@ fn array_units(lines: &[String]) -> Vec<(usize, String)> {
 /// an allowlist enumeration.
 fn char_allowlist_chars(unit: &str) -> Option<Vec<char>> {
     if unit.contains('[') && unit.contains(']') {
-        let chars = quoted_prefix_chars(unit);
+        // Single-character tokens only: "XLM" is an asset code, not three
+        // strkey prefixes.
+        let chars: Vec<char> = quoted_bodies(unit)
+            .iter()
+            .filter(|b| b.chars().count() == 1)
+            .flat_map(|b| b.chars())
+            .filter(|c| STRKEY_NON_W_CHARS.contains(c) || *c == W_STRKEY_CHAR)
+            .collect();
         return if chars.is_empty() { None } else { Some(chars) };
     }
     // Packed string form (`const STRKEY_PREFIXES: &str = "GMCBXT"`).
@@ -242,133 +258,30 @@ fn char_allowlist_chars(unit: &str) -> Option<Vec<char>> {
     }
 }
 
-/// Remove `/* */` block comments and `//` line comments **without** treating
-/// comment markers inside string/char literals as comments.
-fn strip_comments(s: &str) -> String {
-    #[derive(PartialEq)]
-    enum State {
-        Normal,
-        Str,
-        Char,
-        Block,
-        Line,
-    }
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(b.len());
-    let mut state = State::Normal;
+/// Bodies of quoted literals on a unit, in order (each literal once).
+fn quoted_bodies(line: &str) -> Vec<String> {
+    let b = line.as_bytes();
+    let mut out = Vec::new();
     let mut i = 0;
-    let n = b.len();
-    while i < n {
-        let c = b[i];
-        match state {
-            State::Normal => {
-                if i + 1 < n && c == b'/' && b[i + 1] == b'/' {
-                    state = State::Line;
-                    i += 2;
-                    continue;
+    while i < b.len() {
+        if b[i] == b'\'' || b[i] == b'"' {
+            let quote = b[i];
+            let mut j = i + 1;
+            while j < b.len() && b[j] != quote {
+                if b[j] == b'\\' {
+                    j += 1;
                 }
-                if i + 1 < n && c == b'/' && b[i + 1] == b'*' {
-                    state = State::Block;
-                    i += 2;
-                    continue;
-                }
-                if c == b'"' {
-                    state = State::Str;
-                } else if c == b'\'' {
-                    state = State::Char;
-                }
-                out.push(c as char);
-                i += 1;
+                j += 1;
             }
-            State::Str | State::Char => {
-                let quote = if state == State::Str { b'"' } else { b'\'' };
-                if c == b'\\' {
-                    out.push(c as char);
-                    if i + 1 < n {
-                        out.push(b[i + 1] as char);
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if c == quote {
-                    state = State::Normal;
-                }
-                out.push(c as char);
-                i += 1;
-            }
-            State::Block => {
-                if i + 1 < n && c == b'*' && b[i + 1] == b'/' {
-                    state = State::Normal;
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-            }
-            State::Line => {
-                if c == b'\n' {
-                    state = State::Normal;
-                    out.push(c as char);
-                }
-                i += 1;
+            if j < b.len() {
+                out.push(line[i + 1..j].to_string());
+                i = j + 1;
+                continue;
             }
         }
+        i += 1;
     }
     out
-}
-
-/// Replace the contents of string/char literals with spaces (quotes kept), so
-/// words inside strings do not create address context.
-fn blank_strings(s: &str) -> String {
-    #[derive(PartialEq)]
-    enum State {
-        Normal,
-        Str,
-        Char,
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut state = State::Normal;
-    let mut i = 0;
-    let n = b.len();
-    while i < n {
-        let c = b[i];
-        match state {
-            State::Normal => {
-                if c == b'"' {
-                    state = State::Str;
-                    out.push(c);
-                } else if c == b'\'' {
-                    state = State::Char;
-                    out.push(c);
-                } else {
-                    out.push(c);
-                }
-                i += 1;
-            }
-            State::Str | State::Char => {
-                let quote = if state == State::Str { b'"' } else { b'\'' };
-                if c == b'\\' {
-                    out.push(b' ');
-                    if i + 1 < n {
-                        out.push(b' ');
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                } else if c == quote {
-                    out.push(c);
-                    state = State::Normal;
-                    i += 1;
-                } else {
-                    out.push(b' ');
-                    i += 1;
-                }
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Characters appearing as quoted prefix tokens: single-char tokens (`'G'`) and
@@ -376,18 +289,14 @@ fn blank_strings(s: &str) -> String {
 /// (`"GMCBXT"`). A token mixing in other characters is ignored.
 fn quoted_prefix_chars(line: &str) -> Vec<char> {
     let mut out = Vec::new();
-    for (i, quote) in line.char_indices().filter(|(_, c)| *c == '\'' || *c == '"') {
-        let Some(end) = line[i + 1..].find(quote) else {
-            continue;
-        };
-        let body = &line[i + 1..i + 1 + end];
+    for body in quoted_bodies(line) {
         if body.is_empty() || body.len() > 16 {
             continue;
         }
-        let all_strkey = body
+        if body
             .chars()
-            .all(|c| STRKEY_NON_W_CHARS.contains(&c) || c == W_STRKEY_CHAR);
-        if all_strkey {
+            .all(|c| STRKEY_NON_W_CHARS.contains(&c) || c == W_STRKEY_CHAR)
+        {
             out.extend(body.chars());
         }
     }
@@ -450,7 +359,7 @@ fn emit(
         "https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0023.md",
     ])
     .limitations(
-        "Only literal allowlists in address-related files; confirm custom decoders manually.",
+        "Only literal allowlists with per-unit provable Stellar context in source code; confirm custom decoders and other validation shapes manually.",
     )
 }
 
@@ -506,7 +415,7 @@ mod tests {
     #[test]
     fn strip_comments_preserves_url_inside_string() {
         let src = r#"let u = "https://example.org"; // address-context"#;
-        let stripped = strip_comments(src);
+        let stripped = crate::scan::strip_comments(src, false, true);
         assert!(stripped.contains("https://example.org"));
         assert!(!stripped.contains("address-context"));
     }
@@ -514,7 +423,7 @@ mod tests {
     #[test]
     fn strip_comments_handles_escaped_quote() {
         let src = r#"let s = "a\"b//c"; // trailing"#;
-        let stripped = strip_comments(src);
+        let stripped = crate::scan::strip_comments(src, false, true);
         assert!(stripped.contains(r#""a\"b//c""#));
         assert!(!stripped.contains("trailing"));
     }
@@ -608,12 +517,70 @@ mod tests {
 
     #[test]
     fn flags_allowlist_named_prefixes_without_strkey() {
+        // Formerly asserted this fired; a generic name is not Stellar
+        // evidence, so that expectation encoded the false positive.
         let src = "const PREFIXES: &[char] = &['G', 'M', 'C', 'B'];\n";
-        let f = WAddressRule.scan(&ctx("x.rs", src));
-        assert_eq!(
-            f.len(),
-            1,
-            "allowlist-named declaration must be detected: {f:?}"
-        );
+        assert!(WAddressRule.scan(&ctx("x.rs", src)).is_empty());
+    }
+
+    // ---- Regression tests (2026-12-11 audit) ----
+
+    #[test]
+    fn audit_comment_and_duplicate_chars_do_not_fire() {
+        let src = "fn strkey(){}\n// old: ['G','M','C']\nlet grades=['G','G','G'];\n";
+        assert!(WAddressRule.scan(&ctx("x.rs", src)).is_empty());
+    }
+
+    #[test]
+    fn prose_markdown_and_generated_reports_never_fire() {
+        let src = "strkey allowlist ['G','M','C','B','X','T'].contains(&c)\n";
+        for f in ["README.md", "report.json", "report.txt", "notes.txt"] {
+            assert!(WAddressRule.scan(&ctx(f, src)).is_empty(), "{f}");
+        }
+    }
+
+    #[test]
+    fn asset_codes_are_not_prefixes() {
+        let src = "const strkeyAssets = [\"XLM\", \"USDC\", \"BTC\"];\nfn f(c) { return [\"XLM\",\"GMC\"].includes(c); }\n";
+        assert!(WAddressRule.scan(&ctx("x.ts", src)).is_empty());
+    }
+
+    #[test]
+    fn unrelated_array_in_strkey_file_does_not_fire() {
+        let src = "fn decode_strkey() {}\n\n\nfn palette() -> [char; 3] { ['G', 'M', 'C'] }\n";
+        assert!(WAddressRule.scan(&ctx("x.rs", src)).is_empty());
+    }
+
+    #[test]
+    fn signer_and_account_only_allowlists_do_not_fire() {
+        for src in [
+            "const SIGNER_STRKEY_PREFIXES: &[char] = &['G', 'M', 'C'];\n",
+            "fn valid_account_strkey(c: char) -> bool {\n    ['G', 'M', 'C', 'B'].contains(&c)\n}\n",
+        ] {
+            assert!(WAddressRule.scan(&ctx("x.rs", src)).is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn genuine_js_strkey_allowlist_fires() {
+        let src = "export const STRKEY_PREFIXES = ['G', 'M', 'C', 'B'];\n";
+        assert_eq!(WAddressRule.scan(&ctx("x.ts", src)).len(), 1);
+    }
+
+    #[test]
+    fn gmct_predicate_without_stellar_context_is_not_high() {
+        for src in [
+            "fn f(c: char) -> bool { ['G','M','C','T'].contains(&c) }\n",
+            "const VALID_GRADES: &[char] = &['G', 'M', 'C', 'T'];\n",
+            "const PREFIXES: &[char] = &['G', 'M', 'C', 'B'];\n",
+        ] {
+            assert!(WAddressRule.scan(&ctx("x.rs", src)).is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn multiline_array_opening_without_quote_with_strkey_context_fires() {
+        let src = "const STRKEY_PREFIXES: &[char] = &[\n    'G',\n    'M',\n    'C',\n];\n";
+        assert_eq!(WAddressRule.scan(&ctx("x.rs", src)).len(), 1);
     }
 }
