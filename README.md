@@ -125,11 +125,11 @@ block per finding, and finally the report's notices — the static-analysis
 caveats that also appear in the JSON `notices` array and the SARIF report.
 
 `--format json` emits a stable-schema report. The shape is versioned by
-`schema_version` (currently `"1.1"`):
+`schema_version` (currently `"1.2"`):
 
 ```jsonc
 {
-  "schema_version": "1.1",
+  "schema_version": "1.2",
   "tool": { "name": "stellar-upgrade-radar", "version": "0.1.0" },
   "target": { "path": ".", "protocol_version": 30, "protocol_name": "Bell", "scanned_at_epoch": 1728000000 },
   "summary": {

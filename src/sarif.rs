@@ -14,9 +14,15 @@
 //!   offset landing inside a multibyte UTF-8 character is mapped to that
 //!   character's start). Declaring `unicodeCodePoints` without converting would
 //!   be wrong, so the conversion is performed.
-//! - **Notices** are emitted under `runs[0].properties.notices` (documented)
-//!   rather than as notification descriptors, to avoid referencing a
-//!   `reportingDescriptor` that is not defined in the run.
+//! - **Notices** are emitted under `runs[0].properties.notices` (documented).
+//! - **Errors and skipped files** use the standard SARIF invocation:
+//!   `runs[0].invocations[0].executionSuccessful` is `false` whenever the
+//!   report carries an error (baseline unavailable, scope incomplete,
+//!   nothing scannable), and `toolExecutionNotifications` carries one
+//!   `level: "error"` notification per error plus `level: "warning"` per
+//!   skipped file. No ad-hoc properties: an unreadable root can no longer
+//!   look like a clean empty run to a SARIF consumer that honours
+//!   invocations.
 //! - **`partialFingerprints`** uses a stable, **non-cryptographic** FNV-1a 64
 //!   hash of `(rule_id, file, line, snippet)` under the key
 //!   `stellarUpgradeRadarStableId`. It is a matching id for baselines/dedup, not
@@ -35,6 +41,21 @@ pub const REPO_URL: &str = "https://github.com/UprarLabs/stellar-upgrade-radar";
 pub fn to_sarif(report: &Report) -> Value {
     let rules: Vec<Value> = report.rules.iter().map(rule_descriptor).collect();
     let results: Vec<Value> = report.findings.iter().map(|f| result(report, f)).collect();
+    let mut notifications: Vec<Value> = report
+        .errors
+        .iter()
+        .map(|e| json!({ "message": { "text": e }, "level": "error" }))
+        .collect();
+    notifications.extend(report.skipped.iter().map(|s| {
+        json!({
+            "message": { "text": format!("skipped {} ({})", s.file, s.reason) },
+            "level": "warning",
+        })
+    }));
+    let mut invocation = json!({ "executionSuccessful": report.errors.is_empty() });
+    if !notifications.is_empty() {
+        invocation["toolExecutionNotifications"] = json!(notifications);
+    }
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -48,6 +69,7 @@ pub fn to_sarif(report: &Report) -> Value {
                 }
             },
             "columnKind": "unicodeCodePoints",
+            "invocations": [invocation],
             "results": results,
             "properties": {
                 "notices": report.notices,
