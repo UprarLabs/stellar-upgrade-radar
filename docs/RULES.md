@@ -157,8 +157,14 @@ Terraform) are absent.
   unusual layout can defeat. JS lockfile search checks the manifest directory
   and at most 6 directories above it, stops at a `.git` directory, and never
   leaves the scan root; multiple distinct resolutions are manual-review.
-  A range is never the resolved version, though a lower bound already on a
-  verified line can be Ready. **JS Ready = 17.3+ within major 17 only.**
+  A range is never the resolved version. A JS npm constraint is evaluated
+  whole, as intervals across every `||` alternative and AND comparator
+  (caret/tilde/wildcard/hyphen/partial versions), and is Ready only when
+  every alternative admits only the verified line: `17.3.0 || 12.0.0` is a
+  manual-review finding, and an unbounded `>=17.3.0` alone is manual-review
+  because it admits unverified majors. Dist-tags, URL/`file:`/`workspace:`/
+  `catalog:` specifiers, and invalid or unsatisfiable Stellar constraints
+  are explicit errors (exit 2), never clean. **JS Ready = 17.3+ within major 17 only.**
   16.4.0 predates (Medium; its notes say `Address`/`scValToNative`/helpers
   throw on muxed contract addresses), 16.4.1+/16.5+ and other majors are
   unverified Low/manual-review. **Go Ready = 0.8+ within 0.x**; `replace` is
@@ -175,10 +181,12 @@ Terraform) are absent.
   `Pipfile.lock` — subset shape checks, not full schemas; a refused text
   lockfile errors too) errors the report (exit 2), and a wrong-shape
   structured companion is never trusted as resolution. Not every malformed
-  manifest errors: heuristic/text inputs (go.mod/requirements/mix garbage
-  without an SDK token, a valid-TOML pyproject of the wrong shape) can exit
-  0, and an ununderstood SDK token may only baseline-protect without a
-  notice.   Companion contract: only `NotFound` is absent; a refused (symlink,
+  manifest errors: garbage text without a Stellar declaration (or a
+  valid-TOML pyproject with no Stellar dependency context) can exit 0, but a
+  detected unsupported or unintelligible Stellar SDK declaration is an
+  explicit error (exit 2) that also protects the baseline; non-Stellar
+  declarations and mere mentions (description/keywords/comments) never
+  error.  Companion contract: only `NotFound` is absent; a refused (symlink,
   non-regular, unreadable, outside-root) or malformed/wrong-shape consulted
   companion errors the report, protects its manifest, and cancels companion
   resolution for that manifest — no stale, ancestor, or other-format fallback
@@ -194,23 +202,30 @@ Terraform) are absent.
   Remaining false negatives and heuristic limits, stated plainly (no full
   parsers, no universal resolver or complete dependency graph):
   `peerDependencies` is shape-validated but never read, and dev/optional
-  dependencies get production severity. JS has no semver parser — a naive
-  first lower bound only, so unions, hyphen ranges, upper bounds,
-  `>=17.3.0` resolving another major, and workspace/catalog/file/git/URL
-  specs can be misclassified or manual-review; "Ready" is threshold logic,
-  not proven resolution for every range. Cargo same-name packages resolve by
+  dependencies get production severity. JS constraint evaluation is interval
+  logic over the modelled npm grammar, not a full semver/resolver
+  implementation: npm prerelease admission is not modelled (a prerelease
+  comparator never guarantees Ready), and "Ready" for a range means every
+  alternative admits only the verified line, not a proven resolved version. Cargo same-name packages resolve by
   first matching lock name, ignoring source/version identity (transitive
   reachability starts from all same-name packages); excluded members,
   patch/replace, features, and prerelease semantics beyond major are not
-  modelled. Python reads the first declaration only: multiline `pyproject`
-  entries, extras arrays, quoted Poetry keys, PEP 503 case/underscore/dot
-  spellings, dependency groups, `-r` includes, and complex markers may yield
-  no finding (some only baseline-protect, so an ordinary scan can exit 0).
+  modelled. Python `pyproject.toml` is read from parsed TOML in dependency
+  contexts (multiline arrays, optional/dependency-groups, build-system,
+  Poetry tables/inline/array forms, Hatch/uv/PDM, PEP 503 spellings) and
+  requirements handle extras, `#egg=`, and hash continuations, but only the
+  first readable `stellar-sdk` declaration is reported, `-r`/`-c` includes
+  are not followed, environment markers are not evaluated, and a form the
+  reader cannot understand is an error rather than a finding. Go is
+  directive-aware (`exclude`/`retract` are not dependencies; a bare/invalid
+  Stellar `require`, a replace-only or major-suffix SDK module errors) and
+  Elixir dependency tuples may span lines; unintelligible Stellar
+  declarations in either are errors.
   Yarn/pnpm and poetry/uv/Pipfile text extraction are a marker plus a
-  `version` within four lines; Mix is a first same-line declaration plus a
-  textual sibling lock; Go reads `go.mod` text only (`go.sum` never
-  consulted, first module, exact unversioned `replace` left side,
-  inline-comment and versioned-module limits). Garbage text lockfiles have no
+  `version` within four lines; Mix tuples are read textually (possibly across
+  lines) plus a textual sibling lock, with no Elixir evaluation; Go reads
+  `go.mod` directives only (`go.sum` never consulted, no module graph or
+  MVS resolution). Garbage text lockfiles have no
   malformed status unless refused/unreadable — they can simply not resolve,
   or be misread if they contain a recognized version shape. `deno.json` and
   `Pipfile` are not dispatched, and undispatched formats are not explicitly
@@ -249,8 +264,10 @@ Terraform) are absent.
   never flagged. `DataKey::Balance(who)`, multiline chains, tuples/vectors,
   helpers, `extend_ttl`, shadowing, and cross-function flow are not modelled.
 
-Unverified, stated plainly: non-Unix behaviour, crash durability, real
-race timing, and GitHub-hosted Actions runtime have not been verified. Root
+Unverified, stated plainly: non-Unix behaviour, crash durability, and real
+race timing have not been verified. GitHub-hosted CI and Action self-checks
+have run green on this stack; outputs from a failed composite step are not
+asserted. Root
 replacement after collection is proven only at library level through a hidden
 test seam; CLI exit 2 for that exact mid-scan timing is NOT TESTED. The root
 snapshot is checked at points, not held — residual TOCTOU, swap-and-swap-back,

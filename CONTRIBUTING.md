@@ -17,7 +17,8 @@ cargo test --all-targets --locked
 
 `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test --all-targets`
 must all pass before a pull request is merged. The configured CI runs the
-same locked commands; hosted runtime for the current contracts is NOT TESTED.
+same locked commands, and GitHub-hosted CI has run green on the current
+stack (see the checks on the relevant pull request).
 
 ## How rules are designed
 

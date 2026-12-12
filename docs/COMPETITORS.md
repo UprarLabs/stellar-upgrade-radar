@@ -55,6 +55,6 @@ indexers, and infrastructure are not covered).
   Detecting "compiles a non-default XDR feature" is not implemented; the
   live issue text should be checked before relying on its premise.
 
-Caveat: some detected-but-ununderstood dependencies produce baseline
-protection without a finding, and `static` findings can be contextually
+Caveat: a detected but unsupported or unintelligible Stellar SDK declaration
+is a report error (exit 2) rather than a finding, and `static` findings can be contextually
 wrong. No adoption or exclusivity claim is made.

@@ -102,8 +102,8 @@ with two reproducibility guardrails:
   cargo itself decides what to rebuild from the restored `target/`.
 
 Tradeoff, stated plainly: a cold-cache run pays a full release build
-(roughly 2–4 minutes on a GitHub-hosted runner); a prebuilt binary would be
-seconds. When release binaries ship, this Action should switch to downloading
+on a GitHub-hosted runner; a prebuilt binary would be seconds. No timing
+figure is claimed. When release binaries ship, this Action should switch to downloading
 a checksummed binary for the runner's platform and keep the source build only
 as a fallback.
 
@@ -121,21 +121,16 @@ essentially uncovered and events/indexers and infrastructure are absent. It
 does not replace integration testing against a Protocol 30 node or SDK. See
 the project README's "Current limitations" and `docs/RULES.md`.
 
-## Linting
+## Verification status
 
-The example workflow and the self-check workflow are linted with
-[actionlint](https://github.com/rhysd/actionlint) (`v1.7.12`, clean):
-
-```sh
-actionlint .github/actions/upgrade-radar/example-workflow.yml \
-  .github/workflows/upgrade-radar.yml
-```
-
-`action.yml` itself is a documented exemption from actionlint: actionlint
-only parses workflow files, and passing it an Action definition makes it
-demand `jobs`/`on` sections that an Action never has (verified with v1.7.12).
-The Action definition is instead validated by YAML parsing plus the
-self-check workflow below, which executes it end-to-end on every push.
+The check script (`run-check.sh`) is tested locally against the real binary
+(clean/findings/error mapping, the `fail-on-findings` default and opt-out,
+invalid input, hostile paths), and the YAML parses. GitHub-hosted CI and
+Action runtime have run green on this stack; see the checks on the relevant
+pull request for the current head. Outputs from a failed composite step are
+not asserted or relied on. Local-path use is not Marketplace availability,
+and no release tag contains this Action yet — the examples pin a full commit
+SHA.
 
 The self-check workflow (`.github/workflows/upgrade-radar.yml`) dogfoods this
 Action against the repo's own `examples/ready` (clean), `examples/not-ready`

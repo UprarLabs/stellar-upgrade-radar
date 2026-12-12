@@ -67,17 +67,19 @@ Sources consulted for SDK readiness:
   prereleases, and Python/Elixir (no verified release in this dated registry)
   are manual-review/unknown — the tool does not guess a minimum.
 - A manifest range is never treated as the resolved version; a lockfile
-  resolution is preferred where the bounded search finds one, and a range
-  that only *might* satisfy a threshold is unknown rather than asserted
-  (a lower bound already on a verified line can be Ready).
+  resolution is preferred where the bounded search finds one. A JS npm
+  constraint is evaluated whole (every `||` alternative and AND comparator)
+  and is Ready only when every alternative admits only the verified line, so
+  an unbounded `>=17.3.0` alone is manual-review; unsupported, invalid, or
+  unsatisfiable Stellar constraints are errors (exit 2).
 - This registry *should* be re-checked before each release; as of this
   correction the 2026-10 SDK entries above have not been, and are labelled
   with that date instead of being presented as current.
 
-Implementation caveats (see `RULES.md` for the full list): JS ranges use a
-naive first lower bound, not a semver parser, so a "Ready" threshold is not
-proven resolution for every range; `peerDependencies` is never read; Go reads
-`go.mod` text only (`go.sum` never consulted); yarn/pnpm/poetry/uv/mix locks
-are text heuristics; and an ununderstood Python/Elixir declaration may yield
-no finding rather than manual-review. This registry has not been re-verified
+Implementation caveats (see `RULES.md` for the full list): JS constraints are
+interval-evaluated over the modelled npm grammar, not resolved by a full
+semver resolver (prerelease admission is not modelled); `peerDependencies`
+is never read; Go reads `go.mod` directives only (`go.sum` never consulted);
+yarn/pnpm/poetry/uv/mix locks are text heuristics; and an unsupported or
+unintelligible Stellar declaration is an error (exit 2), not a finding. This registry has not been re-verified
 since 2026-10.

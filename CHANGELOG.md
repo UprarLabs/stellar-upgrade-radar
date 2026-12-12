@@ -12,8 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   scope), an unscannable or incompletely scoped scan, and a root deleted or
   replaced during the operation (never recreated); the old baseline stays
   byte-identical and the exit code is 2. Refused/malformed/empty/wrong-shape
-  structured companions and ununderstood text-manifest SDK declarations
-  protect their manifest, and any error or protected file refuses the CLI
+  structured companions and unsupported/unintelligible Stellar SDK declarations
+  error and protect their manifest, and any error or protected file refuses the CLI
   refresh before any write (byte-identical, exit 2); only skipped-file
   warnings merge. Absent companions protect nothing. Baseline
   errors and incomplete scope are carried in the report itself (`ERROR:`
@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Breaking exit code:** an incomplete/errored scan (unlistable directory
   or entry error, rejected `.gitignore`, malformed/wrong-shape validated structured
   manifest or consulted companion (refused text lockfiles included;
-  heuristic/text manifests do not always error), root changed during the
+  unsupported/unintelligible Stellar SDK declarations included; garbage text without one may not error), root changed during the
   operation, baseline unavailable) now
   exits **2**, including without `--baseline-write`, and 2 beats 1
   (findings may also be present). 0 = completed without findings (empty/
@@ -34,8 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   newly fail; migrate by distinguishing 1 from 2 as in the README, never
   `|| true`. No version bump is made here — this must ship as a breaking
   release: merging this is not a decision that it is safe to ship to
-  consumers before a versioning/breaking-release decision (examples pin
-  the moving `@main`). Library compatibility: `Report.errors` (never
+  consumers before a versioning/breaking-release decision (the Action
+  examples pin the full commit SHA `445da22609c483210b29aa22735e433f7fd11f6e`). Library compatibility: `Report.errors` (never
   serialized) and `Report.skipped`, `ScanOptions`
   `root_kind`/`root_snapshot`, `FileCtx` construction, and changed API
   signatures (e.g. single-file context) can break external struct literals
@@ -47,7 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (interior `RefCell` companion state), so sharing contexts across
   threads will not compile.
 - No version bump, tag, or release is made here: the crate is still `0.1.0`,
-  Action examples use the moving `@main`, and these contracts must ship as an
+  Action examples pin a full commit SHA rather than a tag, and these contracts must ship as an
   explicit breaking release with `docs/MIGRATION.md`. Merging alone is not a
   consumer-release decision.
 - Shape validation of `package.json`/`deno.lock` no longer hides findings
@@ -65,8 +65,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (multiline allowlists joined; comment-only context is missed), SUR-1003
   needs real panic tokens outside strings, and SUR-1006 detects one-argument
   `get`/`has`/`remove`. Action inputs pass through `env:`, never shell
-  interpolation; findings set `status=findings` and the step succeeds, so
-  consumers gate explicitly (GitHub-hosted runtime NOT TESTED). Full API
+  interpolation; findings fail the Action step by default
+  (`fail-on-findings: true`, explicit `false` opt-out, errors always fail),
+  and GitHub-hosted CI/Action self-checks have run green on this stack.
+  JS npm constraints are evaluated whole (`17.3.0 || 12.0.0` is a finding,
+  unbounded `>=17.3.0` alone is manual-review, unsupported/invalid Stellar
+  constraints error), multiline Python dependency arrays are detected, and
+  unintelligible Python/Go/Elixir Stellar declarations error;
+  `peerDependencies` remains unread. Full API
   inventory: `docs/MIGRATION.md`.
 
 ### Fixed (safety and data integrity)
@@ -119,11 +125,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   fingerprints, with the column limitation documented in `docs/SARIF.md`
   (#10).
 - Reusable GitHub Action (`.github/actions/upgrade-radar/action.yml`) with
-  `min-severity` + `path` inputs, a pinned Rust toolchain (1.100.0), a cached
+  `min-severity` + `path` + `fail-on-findings` inputs, a pinned Rust toolchain (1.100.0), a cached
   source build (no prebuilt binaries ship with v0.1.0 yet), and a dogfooding
-  self-check workflow (clean, findings asserted via outputs, an error fixture
-  that must fail, `min-severity: high` on a medium-only fixture; configured
-  and locally tested, GitHub-hosted runtime NOT TESTED); example workflow and
+  self-check workflow (clean, findings failing by default, findings outputs
+  under the opt-out, an error fixture that must fail even with the opt-out,
+  `min-severity: high` on a medium-only fixture; locally tested and
+  GitHub-hosted green on this stack); example workflow and
   full documentation in the Action's README and the main README (#15).
 - SUR-1002 JavaScript lockfile search bound documented and pinned: the
   search walks up at most 6 directories from the manifest, stops at a

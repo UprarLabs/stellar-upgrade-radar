@@ -30,22 +30,32 @@ API only. Backward compatibility is not claimed.
 - `--baseline-write` is directory-only and refuses before any write (existing
   baseline byte-identical, exit 2) on a single/special file, empty or
   no-source-scope root, incomplete scope, root change, any report error, or
-  any protected file — including a protected-but-unerrored ununderstood SDK
-  declaration. Only skipped-file warnings without errors/protection merge.
+  any protected file — including an unsupported or unintelligible Stellar SDK
+  declaration, which is itself a report error (exit 2). Only skipped-file warnings without errors/protection merge.
   See `SUPPRESSION-BASELINE.md`.
 - Finding sets changed: rules were narrowed and corrected (see `RULES.md`), so
   exact findings, severities, and counts are not stable across this upgrade.
-  Review the new report before re-baselining.
+  In particular, JS npm constraints are evaluated whole (every `||`
+  alternative and AND comparator): `17.3.0 || 12.0.0` is a finding, not
+  clean, an unbounded `>=17.3.0` alone is manual-review (it admits unverified
+  majors), and dist-tags, URL/`file:`/`workspace:`/`catalog:` specifiers, and
+  invalid/unsatisfiable Stellar constraints are errors (exit 2), as are
+  unintelligible Python/Go/Elixir Stellar declarations; common multiline
+  Python dependency arrays are detected. `peerDependencies` is still never
+  read. Review the new report before re-baselining.
 
 ## GitHub Action
 
-Inputs are only `path` and `min-severity`; outputs are `status` and
-`exit-code`. Breaking: CLI exit 1 now sets `status=findings` and the step
-**succeeds** — consumers must add an explicit gate step (example in the
-README and the Action README), or findings will not fail the job. Exit 2 or an
-unexpected code fails the step. No tag or approved immutable public pin
-contains this contract; examples use the moving `@main`. GitHub-hosted runtime
-is NOT TESTED.
+Inputs are `path`, `min-severity`, and `fail-on-findings` (default `true`);
+outputs are `status` and `exit-code`. Findings (CLI 1) fail the step by
+default, so an existing gate keeps gating; `fail-on-findings: false` is the
+explicit opt-out for consumers who read the outputs and gate themselves.
+Exit 2 or an unexpected code always fails the step, opt-out or not, and a
+`fail-on-findings` value other than exactly `true`/`false` fails closed.
+No release tag contains this contract; the examples pin the full immutable
+commit SHA `445da22609c483210b29aa22735e433f7fd11f6e` (the fail-on-findings fix), never a moving branch ref.
+GitHub-hosted CI and Action self-checks have run green on this stack; outputs
+from a failed composite step are not relied on.
 
 ## Public Rust API
 

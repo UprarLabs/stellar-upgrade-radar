@@ -122,8 +122,9 @@ snapshotting, refresh eligibility, and exit codes and must check themselves
 carries any error **or** any protected file, `--baseline-write` refuses
 before any write — existing baseline byte-identical, exit 2. That includes
 malformed/refused companions, malformed manifests, incomplete scope, and an
-ununderstood SDK declaration that is protected without an error (an ordinary
-scan of the last may look clean; protected state is not serialized). Only
+unsupported or unintelligible Stellar SDK declaration (itself a report
+error; protected state is not serialized, but no current protection path
+presents as clean). Only
 skipped-file warnings without errors or protection still use merged refresh,
 carrying over old entries for skipped files/directories (re-serialized, so
 unknown fields and duplicate identities do not survive). Direct library
@@ -135,10 +136,9 @@ manifest, and cancels companion resolution for that manifest with no fallback
 trusted (subset shape checks, not full schemas; refused text lockfiles
 included). Text-scan lockfiles (yarn/pnpm/poetry/uv/mix) have no parser here,
 so unrecognized content is simply not a resolution and no structural
-validation is claimed. Text manifests are narrow: invalid `pyproject.toml`
-TOML, or a stellar SDK token the finder could not understand, protects the
-manifest; no token protects nothing, and an understood-but-wrong declaration
-is not guaranteed protection (see `RULES.md`). Deleted or now-gitignored files still drop. A write goes
+validation is claimed. Text manifests are narrow: invalid `pyproject.toml` TOML, or a detected
+unsupported/unintelligible Stellar SDK declaration, errors and protects the
+manifest; no Stellar declaration protects nothing (see `RULES.md`). Deleted or now-gitignored files still drop. A write goes
 through a temp file created exclusively (`create_new`) in the baseline
 directory — a pre-existing temp path, symlink or not, is never opened or
 truncated, the next candidate name is tried instead — then renamed over

@@ -77,11 +77,14 @@ cargo test --all-targets --locked
 - A public repository with a working CLI; MIT/Apache-2.0 dual license,
   Copyright (c) 2026 UprarLabs.
 - v0.1.0 was released 2026-11-26 and predates the current contracts; no
-  breaking release, tag, prebuilt binary, or immutable Action pin has been
-  published for them. See `MIGRATION.md`.
-- Authored fixtures and regression tests run locally; test count is not
-  coverage and no precision/recall claim is made. The historical corpus has
-  not been rerun after remediation (`LIMITATIONS.md`).
-- GitHub-hosted CI/Action runtime for the current contracts is NOT TESTED.
+  breaking release, tag, or prebuilt binary has been published for them, and
+  the Action examples pin a full commit SHA rather than a tag. See
+  `MIGRATION.md`.
+- Authored fixtures and regression tests run locally and in GitHub-hosted CI,
+  which has run green on this stack including the Action self-checks; test
+  count is not coverage and no recall claim is made. The nine-repository
+  corpus was rerun with the stack before the 2026-12-12 P1 remediation
+  (364 findings, 31 false positives, 0 High false positives) and has not
+  been rerun after those fixes (`LIMITATIONS.md`).
 - No external adoption, contributor lifecycle, or program-acceptance claim is
   made here.

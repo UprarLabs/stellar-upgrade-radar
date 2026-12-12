@@ -70,8 +70,9 @@ mapping itself is by severity, not by kind.
 `runs[0].invocations[0].executionSuccessful` is `false` whenever the report
 carries an error (baseline unavailable, scan scope incomplete including
 unlistable directories, malformed validated structured manifest or consulted companion (refused text lockfiles included), root changed,
-nothing scannable beside skipped files, refused baseline refresh); an
-ordinary protected-no-error state is not represented; `toolExecutionNotifications` carries one `level: "error"`
+nothing scannable beside skipped files, refused baseline refresh,
+unsupported/unintelligible Stellar SDK declaration); protected state itself
+is not serialized, but every current protection path is also an error; `toolExecutionNotifications` carries one `level: "error"`
 notification per error and one `level: "warning"` per skipped file, with no
 descriptor references. A consumer that ignores invocations can still misread
 an errored run as empty — the CLI exit code is 2 either way.

@@ -18,7 +18,7 @@ invocation notifications.
 Schema 1.2 has no error field and forbids extra properties, so every
 report error is a `notices` string beginning exactly `ERROR:` — baseline
 unavailable, scan scope incomplete (unlistable directory, entry error,
-rejected `.gitignore`), malformed/wrong-shape validated structured manifest or consulted companion (refused included, text lockfiles too; genuinely absent excluded; heuristic/text manifests do not always error), root
+rejected `.gitignore`), malformed/wrong-shape validated structured manifest or consulted companion (refused included, text lockfiles too; genuinely absent excluded; unsupported/unintelligible Stellar SDK declarations included; garbage text without one may not error), root
 changed, refused refresh, or nothing scannable beside skipped files. This
 prefix is the contract: a report carrying one is incomplete or
 unsuppressed, an empty `findings` list beside it is **not** clean, and the
@@ -27,10 +27,9 @@ notices, not only `findings`. `skipped` alone is a warning (an enumerated
 entry that was binary/non-UTF-8/symlink/unreadable); errors mean scope or
 assessment could not be established. The JSON Schema validates structure
 only — it cannot and does not validate this error semantics. No schema
-version change: shape is unchanged. A refused `--baseline-write` (including a
-protected-but-unerrored manifest) is such an `ERROR:`/exit-2 case; protected
-state itself is not serialized, so an ordinary protected-no-error report may
-look clean.
+version change: shape is unchanged. A refused `--baseline-write` is such an `ERROR:`/exit-2 case; protected
+state itself is not serialized, but every current protection path also
+records a report error, so protection never presents as clean.
 
 ## What `schema_version` means
 
