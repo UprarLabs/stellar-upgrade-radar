@@ -33,6 +33,9 @@ pub struct FileCtx {
     baseline_protected: RefCell<bool>,
     /// Malformed/wrong-shape dispatched manifest: assessment incomplete.
     assessment_errors: RefCell<Vec<String>>,
+    /// A consulted companion failed; no other companion may then be
+    /// trusted as resolution for this file (no stale fallback).
+    companion_failed: RefCell<bool>,
 }
 
 /// What happened when a rule consulted a companion file.
@@ -66,6 +69,7 @@ impl FileCtx {
             companion_outcomes: RefCell::new(Vec::new()),
             baseline_protected: RefCell::new(false),
             assessment_errors: RefCell::new(Vec::new()),
+            companion_failed: RefCell::new(false),
         }
     }
 
@@ -206,7 +210,47 @@ impl FileCtx {
             companion_outcomes: RefCell::new(Vec::new()),
             baseline_protected: RefCell::new(false),
             assessment_errors: RefCell::new(Vec::new()),
+            companion_failed: RefCell::new(false),
         })
+    }
+
+    /// Read a companion file (lockfile / workspace manifest) only if it is
+    /// a regular, non-symlink file whose canonical path is inside the
+    /// canonical scan root. Absent files are `None`; every refusal of an
+    /// existing candidate is recorded as an explicit notice. Contents of
+    /// files outside the scan root are never read.
+    pub(crate) fn read_companion(&self, candidate: &Path) -> Option<String> {
+        let root = self.scan_root.as_deref()?;
+        let (status, text) = match validated_companion(root, candidate) {
+            Ok(Some(path)) => match fs::read_to_string(&path) {
+                Ok(text) => (CompanionStatus::Read, Some(text)),
+                Err(e) => {
+                    self.mark_companion_error(&format!(
+                        "companion file {} could not be read ({e})",
+                        candidate.display()
+                    ));
+                    (CompanionStatus::Refused, None)
+                }
+            },
+            Ok(None) => (CompanionStatus::Absent, None),
+            Err(why) => {
+                self.mark_companion_error(&format!(
+                    "companion file {} refused: {why}",
+                    candidate.display()
+                ));
+                (CompanionStatus::Refused, None)
+            }
+        };
+        let outcome = CompanionOutcome {
+            manifest: self.rel_path.clone(),
+            companion: rel_string(root, candidate),
+            status,
+        };
+        let mut outcomes = self.companion_outcomes.borrow_mut();
+        if !outcomes.contains(&outcome) {
+            outcomes.push(outcome);
+        }
+        text
     }
 
     pub(crate) fn companion_notices(&self) -> Vec<String> {
@@ -217,8 +261,53 @@ impl FileCtx {
         self.companion_outcomes.borrow().clone()
     }
 
+    pub(crate) fn mark_baseline_protected(&self) {
+        *self.baseline_protected.borrow_mut() = true;
+    }
     pub(crate) fn baseline_protected(&self) -> bool {
         *self.baseline_protected.borrow()
+    }
+    /// A dispatched structured manifest could not be fully assessed.
+    /// Protects the baseline and becomes a report error (CLI exit 2);
+    /// detection of whatever is readable continues regardless.
+    pub(crate) fn mark_assessment_error(&self, why: &str) {
+        self.mark_baseline_protected();
+        let msg = format!(
+            "{} is malformed or wrong-shape ({why}); its assessment is incomplete",
+            self.rel_path
+        );
+        let mut v = self.assessment_errors.borrow_mut();
+        if !v.contains(&msg) {
+            v.push(msg);
+        }
+    }
+    /// A relevant declaration is present but in a form the scanner does
+    /// not model (unsupported constraint/specifier, unintelligible SDK
+    /// declaration). Protects the baseline and becomes a report error
+    /// (CLI exit 2): never a silent skip and never presented as clean.
+    pub(crate) fn mark_unsupported_error(&self, why: &str) {
+        self.mark_baseline_protected();
+        let msg = format!("{}: {why}; its assessment is incomplete", self.rel_path);
+        let mut v = self.assessment_errors.borrow_mut();
+        if !v.contains(&msg) {
+            v.push(msg);
+        }
+    }
+    /// A consulted companion was refused, malformed, or wrong-shape.
+    /// Protects the baseline and errors the report: a result that may
+    /// depend on it is never presented as clean. Genuinely absent
+    /// (NotFound) companions never reach here.
+    pub(crate) fn mark_companion_error(&self, msg: &str) {
+        *self.companion_failed.borrow_mut() = true;
+        self.mark_baseline_protected();
+        let msg = format!("{msg}; assessment of {} is incomplete", self.rel_path);
+        let mut v = self.assessment_errors.borrow_mut();
+        if !v.contains(&msg) {
+            v.push(msg);
+        }
+    }
+    pub(crate) fn companion_failed(&self) -> bool {
+        *self.companion_failed.borrow()
     }
     pub(crate) fn assessment_errors(&self) -> Vec<String> {
         self.assessment_errors.borrow().clone()
@@ -226,8 +315,9 @@ impl FileCtx {
 
     /// Evidence that a directory scan has a valid project scope a
     /// baseline may be refreshed from: non-empty source code a code rule
-    /// runs on, or an exact manifest/lockfile name SUR-1002 dispatches on
-    /// or consults as evidence. README/LICENSE/notes/reports/generic or
+    /// runs on, or an exact manifest name SUR-1002 dispatches on
+    /// (`deno.lock` included). Evidence-only lockfiles never establish
+    /// scope alone: an unconsulted lockfile proves no project was assessed. README/LICENSE/notes/reports/generic or
     /// empty text never establish scope alone.
     pub fn is_scope_file(&self) -> bool {
         if self.content.trim().is_empty() {
@@ -239,19 +329,11 @@ impl FileCtx {
         matches!(
             self.rel_path.rsplit('/').next().unwrap_or(""),
             "Cargo.toml"
-                | "Cargo.lock"
                 | "package.json"
                 | "deno.lock"
-                | "package-lock.json"
-                | "yarn.lock"
-                | "pnpm-lock.yaml"
                 | "pyproject.toml"
                 | "requirements.txt"
-                | "poetry.lock"
-                | "uv.lock"
-                | "Pipfile.lock"
                 | "go.mod"
-                | "mix.lock"
         )
     }
 }

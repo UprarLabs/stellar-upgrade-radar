@@ -16,8 +16,7 @@
 //!   review (uncertainty is reported, not guessed).
 //! - Other ecosystems: presence only, manual review (no verified minimum).
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::report::{Confidence, Finding, Kind, Severity};
 use crate::rules::{cargo_major_version, Rule};
@@ -50,7 +49,7 @@ impl Rule for DependencyRule {
         "CAP-84, CAP-88"
     }
     fn limitations(&self) -> Option<&'static str> {
-        Some("Rust crate truth is verified against crates.io and the nearest Cargo.lock. Workspaces share one lockfile (field syntax `dep.workspace = true` is recognized). When a lockfile lists multiple versions of a crate, the first is used (order-dependent); confirm the actually-resolved version by manual review. Non-Rust ecosystems (JS/TS, Python, Go, Elixir) are checked from the manifest plus a lockfile (package-lock/yarn/pnpm, poetry/uv/Pipfile, mix.lock); a manifest range is never treated as the resolved version. JS and Go use verified Protocol 30 release thresholds (v16.4.0/v17.3.0 and v0.8.0); Python and Elixir have no verified Protocol 30 release, so they are manual-review. Go honours `replace` directives and treats pseudo-versions and `github.com/stellar/go` as manual-review; Python matches dependency names in context (project names are not flagged); JS resolves monorepo root lockfiles (bounded search) and reports manual-review on ambiguous lockfiles; Elixir git/path deps are unknown. Prerelease versions (e.g. `17.3.0-rc.1`, `v0.8.0-rc.1`) are never auto-Ready — they are reported as manual-review/unknown because prerelease readiness is not provable from the version. Findings report the SDK version, not application runtime or on-chain compatibility.")
+        Some("Rust manifests and Cargo.lock are parsed as TOML: every declaration (normal/dev/build/workspace/target, table/inline/renamed/workspace-field forms) is read. Lockfile resolution is per package from its dependency edges where the package is in the lockfile; a range/unresolvable declaration resolving to a mixture with an old copy is ambiguous manual review (never first-wins), a declaration at/above 30 is flagged stale only when every resolved copy is old, transitive-only old stellar-xdr is Low/manual-review, dev/build copies are Low/manual-review, a workspace-ancestor lockfile wins over a stale nested one, and lockfile search never leaves the scan root. Excluded workspace members and patch/replace sections are not modelled; Rust prereleases are thresholded on major only. JS/TS package.json (dependencies/devDependencies/optionalDependencies, npm aliases, obsolete soroban-client), deno.lock, Python, Go and Elixir are checked as documented in docs/RULES.md; package-lock.json is parsed as JSON while yarn/pnpm and Python/Elixir lockfiles are text scans. A manifest range is never treated as the resolved version (a JS constraint is Ready only when every || alternative admits only the verified line; unsupported or invalid Stellar SDK constraints and declarations are explicit errors, never clean). JS is Ready only on 17.3+ within major 17: 16.4.0 throws on muxed contract addresses and predates, 16.4.1+/16.5+ and other majors are unverified manual review; Go is Ready only on 0.8+ within 0.x. Python and Elixir had no verified Protocol 30 release in the 2026-10 registry, so they are manual-review. Infrastructure pins (Core/Horizon/RPC/Galexie/CLI, Docker/apt/Terraform) are not scanned. Non-Rust prereleases are never auto-Ready. Findings report the SDK version, not application runtime or on-chain compatibility.")
     }
 
     fn scan(&self, ctx: &FileCtx) -> Vec<Finding> {
@@ -82,70 +81,527 @@ enum ManifestReq {
 impl DependencyRule {
     fn scan_cargo(&self, ctx: &FileCtx) -> Vec<Finding> {
         let mut out = Vec::new();
-        let lock_path = ctx.abs_path.as_deref().and_then(nearest_lockfile);
-        let lock_versions = lock_path
-            .as_deref()
-            .and_then(resolved_versions)
+        let Ok(manifest) = toml::from_str::<toml::Value>(&ctx.content) else {
+            // Unparseable manifest: no finding, but baseline refresh must
+            // not drop its old entries as if it had been assessed.
+            ctx.mark_assessment_error("not valid TOML");
+            return out;
+        };
+        if !valid_cargo_manifest_shape(&manifest) {
+            // Valid TOML, but no [package]/[workspace]: not a manifest this
+            // scanner understood. Findings below are unchanged; refresh
+            // must not drop its old entries.
+            ctx.mark_assessment_error("no [package]/[workspace] table");
+        }
+        validate_cargo_sections(ctx, &manifest);
+        let package_name = manifest
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            .map(|s| s.to_string());
+        // nearest_lockfile validates every consulted lock/ancestor shape.
+        let lock_text = nearest_lockfile(ctx);
+        let lock = lock_text
+            .map(|t| parse_lock_packages(&t))
             .unwrap_or_default();
+        let decls = declarations(ctx, &manifest);
 
-        for token in ["stellar-xdr", "soroban-sdk"] {
-            let Some((line_no, req)) = find_req(ctx, token) else {
-                continue;
-            };
-            let raw_line = ctx.lines[line_no - 1].clone();
-            let class = classify_manifest(&req);
+        for decl in &decls {
+            let token = decl.token.as_str();
+            let raw_line = ctx.lines.get(decl.line - 1).cloned().unwrap_or_default();
+            let class = classify_manifest(&decl.req);
             let is_xdr = token == "stellar-xdr";
-            let resolved: Option<(String, u32)> = lock_versions
-                .get(token)
-                .and_then(|v| cargo_major_version(v).map(|m| (v.clone(), m)));
-
-            // Case 1: the manifest itself pins an old concrete version. The pin is
-            // a static defect regardless of what the lockfile says.
-            if let ManifestReq::PinBelow(major) = class {
-                out.push(if is_xdr {
-                    pin_high(self, token, major, &ctx.rel_path, line_no, &raw_line)
-                } else {
-                    pin_soroban_note(self, token, &raw_line, &ctx.rel_path, line_no)
-                });
-                continue;
-            }
-
-            match resolved {
-                // Case 2: the lockfile resolves an old version. Authoritative.
-                Some((ver, major)) if major < MIN_PROTOCOL => {
-                    out.push(if is_xdr {
-                        lock_high(self, token, &ver, &ctx.rel_path, line_no, &raw_line)
-                    } else {
-                        lock_soroban_note(self, token, &ver, &ctx.rel_path, line_no, &raw_line)
-                    });
+            let versions = resolved_for(&lock, package_name.as_deref(), token);
+            let majors: Vec<u32> = versions
+                .iter()
+                .filter_map(|v| cargo_major_version(v))
+                .collect();
+            let old = |rule: &Self, ver: Option<&str>, major: u32| -> Finding {
+                if decl.kind == DepKind::DevBuild {
+                    return manual_note(
+                        rule,
+                        token,
+                        &ctx.rel_path,
+                        decl.line,
+                        &raw_line,
+                        &format!(
+                            "{token} {} is older than Protocol 30, but only as a dev/build dependency; production decoding is not asserted to be affected.",
+                            ver.map(|v| v.to_string()).unwrap_or_else(|| format!("major {major}"))
+                        ),
+                    );
                 }
-                // Case 3: the lockfile resolves a compliant version. Suppress the
-                // ambiguous manifest note; the project is ready.
-                Some(_) => {}
-                // Case 4: no lockfile to consult. Fall back to the manifest only.
-                None => match class {
-                    ManifestReq::PinAtOrAbove => {}
-                    ManifestReq::Range => out.push(range_note(
+                match (is_xdr, ver) {
+                    (true, Some(v)) => {
+                        lock_high(rule, token, v, &ctx.rel_path, decl.line, &raw_line)
+                    }
+                    (true, None) => {
+                        pin_high(rule, token, major, &ctx.rel_path, decl.line, &raw_line)
+                    }
+                    (false, Some(v)) => {
+                        lock_soroban_note(rule, token, v, &ctx.rel_path, decl.line, &raw_line)
+                    }
+                    (false, None) => {
+                        pin_soroban_note(rule, token, &raw_line, &ctx.rel_path, decl.line)
+                    }
+                }
+            };
+
+            match class {
+                // The manifest itself pins an old concrete version.
+                ManifestReq::PinBelow(major) => out.push(old(self, None, major)),
+                ManifestReq::PinAtOrAbove => {
+                    // Stale lockfile only when *every* version this package
+                    // resolves is old; another package's old copy, or a
+                    // dev-only old copy beside a new one, is not this
+                    // declaration's resolution.
+                    if !majors.is_empty() && majors.iter().all(|m| *m < MIN_PROTOCOL) {
+                        out.push(old(self, versions.first().map(|s| s.as_str()), majors[0]));
+                    }
+                }
+                ManifestReq::Range | ManifestReq::Unresolvable => {
+                    if majors.is_empty() {
+                        out.push(match class {
+                            ManifestReq::Range => range_note(
+                                self,
+                                token,
+                                &decl.req,
+                                &ctx.rel_path,
+                                decl.line,
+                                &raw_line,
+                            ),
+                            _ => {
+                                unresolvable_note(self, token, &ctx.rel_path, decl.line, &raw_line)
+                            }
+                        });
+                    } else if majors.iter().all(|m| *m < MIN_PROTOCOL) {
+                        out.push(old(self, versions.first().map(|s| s.as_str()), majors[0]));
+                    } else if majors.iter().any(|m| *m < MIN_PROTOCOL) {
+                        out.push(manual_note(
+                            self,
+                            token,
+                            &ctx.rel_path,
+                            decl.line,
+                            &raw_line,
+                            &format!(
+                                "Cargo.lock resolves more than one {token} version for this package ({}), at least one older than Protocol 30. Which copy decodes ledger data is not statically resolvable.",
+                                versions.join(", ")
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Transitive-only stellar-xdr: no direct declaration, but this
+        // package's lockfile graph reaches an old copy. Low/manual-review:
+        // whether it decodes Protocol 30 ledgers is the dependency's business.
+        if !decls.iter().any(|d| d.token == "stellar-xdr") {
+            if let Some(name) = &package_name {
+                let reachable = reachable_versions(&lock, name, "stellar-xdr");
+                let old_versions: Vec<&String> = reachable
+                    .iter()
+                    .filter(|v| cargo_major_version(v).is_some_and(|m| m < MIN_PROTOCOL))
+                    .collect();
+                if !old_versions.is_empty() {
+                    let line = ctx
+                        .lines
+                        .iter()
+                        .position(|l| l.trim_start().starts_with("name"))
+                        .map(|i| i + 1)
+                        .unwrap_or(1);
+                    let raw = ctx.lines.get(line - 1).cloned().unwrap_or_default();
+                    out.push(manual_note(
                         self,
-                        token,
-                        &req,
+                        "stellar-xdr",
                         &ctx.rel_path,
-                        line_no,
-                        &raw_line,
-                    )),
-                    ManifestReq::Unresolvable => out.push(unresolvable_note(
-                        self,
-                        token,
-                        &ctx.rel_path,
-                        line_no,
-                        &raw_line,
-                    )),
-                    ManifestReq::PinBelow(_) => {}
-                },
+                        line,
+                        &raw,
+                        &format!(
+                            "Cargo.lock reaches stellar-xdr {} transitively from this package (no direct declaration). Confirm no dependency decodes Protocol 30 ledgers with it.",
+                            old_versions
+                                .iter()
+                                .map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ));
+                }
             }
         }
         out
     }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum DepKind {
+    Normal,
+    DevBuild,
+    Workspace,
+}
+
+struct Decl {
+    token: String,
+    req: String,
+    line: usize,
+    kind: DepKind,
+}
+
+/// Every stellar-xdr / soroban-sdk declaration in a parsed Cargo.toml:
+/// normal, dev, build, `workspace.dependencies`, and target-specific
+/// tables, in string, inline-table, `[dependencies.<name>]` table, renamed
+/// (`package = ...`) and `dep.workspace = true` forms (all of which the
+/// TOML parser normalizes).
+fn declarations(ctx: &FileCtx, manifest: &toml::Value) -> Vec<Decl> {
+    let mut out = Vec::new();
+    let table = |section: &str, kind: DepKind, value: Option<&toml::Value>, out: &mut Vec<Decl>| {
+        let Some(map) = value.and_then(|v| v.as_table()) else {
+            return;
+        };
+        for (key, v) in map {
+            let token = v
+                .get("package")
+                .and_then(|p| p.as_str())
+                .unwrap_or(key)
+                .to_lowercase();
+            if token != "stellar-xdr" && token != "soroban-sdk" {
+                continue;
+            }
+            let req = if let Some(s) = v.as_str() {
+                s.to_string()
+            } else if let Some(s) = v.get("version").and_then(|x| x.as_str()) {
+                s.to_string()
+            } else {
+                "{ git/path/workspace }".to_string()
+            };
+            out.push(Decl {
+                token,
+                req,
+                line: decl_line(ctx, section, key),
+                kind,
+            });
+        }
+    };
+    table(
+        "dependencies",
+        DepKind::Normal,
+        manifest.get("dependencies"),
+        &mut out,
+    );
+    table(
+        "dev-dependencies",
+        DepKind::DevBuild,
+        manifest.get("dev-dependencies"),
+        &mut out,
+    );
+    table(
+        "build-dependencies",
+        DepKind::DevBuild,
+        manifest.get("build-dependencies"),
+        &mut out,
+    );
+    table(
+        "workspace.dependencies",
+        DepKind::Workspace,
+        manifest
+            .get("workspace")
+            .and_then(|w| w.get("dependencies")),
+        &mut out,
+    );
+    if let Some(targets) = manifest.get("target").and_then(|t| t.as_table()) {
+        for (cfg, v) in targets {
+            table(
+                &format!("target.{cfg}.dependencies"),
+                DepKind::Normal,
+                v.get("dependencies"),
+                &mut out,
+            );
+            table(
+                &format!("target.{cfg}.dev-dependencies"),
+                DepKind::DevBuild,
+                v.get("dev-dependencies"),
+                &mut out,
+            );
+            table(
+                &format!("target.{cfg}.build-dependencies"),
+                DepKind::DevBuild,
+                v.get("build-dependencies"),
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+/// Line of a declaration: its `[section.key]` header, or the `key = ...`
+/// line inside `[section]`. Approximate only for exotic formatting.
+fn decl_line(ctx: &FileCtx, section: &str, key: &str) -> usize {
+    let norm = |s: &str| s.replace(['\'', '"', ' '], "");
+    let want_section = norm(section);
+    let want_table = norm(&format!("{section}.{key}"));
+    let mut current = String::new();
+    let mut fallback = None;
+    for (i, line) in ctx.lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') && !t.starts_with("[[") {
+            current = norm(&t[1..t.len() - 1]);
+            if current == want_table {
+                return i + 1;
+            }
+            continue;
+        }
+        let name = t
+            .split(['=', '.'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        if name == key && t.contains('=') {
+            if current == want_section {
+                return i + 1;
+            }
+            fallback.get_or_insert(i + 1);
+        }
+    }
+    fallback.unwrap_or(1)
+}
+
+struct LockPkg {
+    name: String,
+    version: String,
+    deps: Vec<(String, Option<String>)>,
+}
+
+/// Dependency sections this scanner reads must be tables when present.
+/// An array/string/scalar section is a manifest error, never silently
+/// "no dependencies"; valid sibling sections are still scanned.
+fn validate_cargo_sections(ctx: &FileCtx, m: &toml::Value) {
+    let check = |name: &str, v: Option<&toml::Value>| {
+        if v.is_some_and(|x| x.as_table().is_none()) {
+            ctx.mark_assessment_error(&format!("{name} is not a table"));
+        }
+    };
+    for k in [
+        "package",
+        "workspace",
+        "dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+        "target",
+    ] {
+        check(k, m.get(k));
+    }
+    if let Some(pkg) = m.get("package").and_then(|p| p.as_table()) {
+        if pkg.get("name").and_then(|n| n.as_str()).is_none() {
+            ctx.mark_assessment_error("package.name is missing or not a string");
+        }
+    }
+    check(
+        "workspace.dependencies",
+        m.get("workspace").and_then(|w| w.get("dependencies")),
+    );
+    if let Some(targets) = m.get("target").and_then(|t| t.as_table()) {
+        for (cfg, v) in targets {
+            check(&format!("target.{cfg}"), Some(v));
+            for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                check(&format!("target.{cfg}.{k}"), v.get(k));
+            }
+        }
+    }
+    // Entries this scanner reads: a string or a table whose
+    // `package`/`version`, when present, are strings.
+    let mut sections: Vec<Option<&toml::Value>> =
+        ["dependencies", "dev-dependencies", "build-dependencies"]
+            .iter()
+            .map(|k| m.get(*k))
+            .collect();
+    sections.push(m.get("workspace").and_then(|w| w.get("dependencies")));
+    if let Some(targets) = m.get("target").and_then(|t| t.as_table()) {
+        for v in targets.values() {
+            sections.extend(
+                ["dependencies", "dev-dependencies", "build-dependencies"]
+                    .iter()
+                    .map(|k| v.get(*k)),
+            );
+        }
+    }
+    for map in sections.into_iter().flatten().filter_map(|v| v.as_table()) {
+        for (key, v) in map {
+            let ok = v.as_str().is_some()
+                || (v.as_table().is_some()
+                    && v.get("package").is_none_or(|x| x.as_str().is_some())
+                    && v.get("version").is_none_or(|x| x.as_str().is_some()));
+            if !ok {
+                ctx.mark_assessment_error(&format!("dependency {key} has an unsupported type"));
+            }
+        }
+    }
+}
+
+/// A Cargo manifest shape: a `[package]` or `[workspace]` table. Valid
+/// TOML without either (empty, `foo = 1`) was not understood as a manifest.
+fn valid_cargo_manifest_shape(v: &toml::Value) -> bool {
+    ["package", "workspace"]
+        .iter()
+        .any(|k| v.get(k).is_some_and(|t| t.as_table().is_some()))
+}
+
+/// A Cargo.lock shape, not merely valid TOML: known top-level keys only,
+/// an integer `version` and/or `[[package]]`/`[root]`, and every package
+/// entry a table with string `name` and `version`. Empty and wrong-shape
+/// files are invalid; this is shape validation, not a full Cargo model.
+fn valid_cargo_lock(text: &str) -> bool {
+    let Ok(v) = toml::from_str::<toml::Value>(text) else {
+        return false;
+    };
+    let Some(t) = v.as_table() else { return false };
+    if t.is_empty()
+        || !t.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "version" | "package" | "root" | "metadata" | "patch"
+            )
+        })
+        || v.get("version").is_some_and(|x| x.as_integer().is_none())
+    {
+        return false;
+    }
+    let packages_ok = match v.get("package") {
+        None => true,
+        Some(p) => p.as_array().is_some_and(|a| {
+            a.iter().all(|e| {
+                e.get("name").and_then(|x| x.as_str()).is_some()
+                    && e.get("version").and_then(|x| x.as_str()).is_some()
+                    && e.get("dependencies").is_none_or(|d| {
+                        d.as_array()
+                            .is_some_and(|a| a.iter().all(|x| x.as_str().is_some()))
+                    })
+            })
+        }),
+    };
+    packages_ok
+        && (v.get("version").is_some() || v.get("package").is_some() || v.get("root").is_some())
+}
+
+fn parse_lock_packages(content: &str) -> Vec<LockPkg> {
+    let Ok(v) = toml::from_str::<toml::Value>(content) else {
+        return Vec::new();
+    };
+    v.get("package")
+        .and_then(|p| p.as_array())
+        .map(|pkgs| {
+            pkgs.iter()
+                .filter_map(|p| {
+                    Some(LockPkg {
+                        name: p.get("name")?.as_str()?.to_string(),
+                        version: p.get("version")?.as_str()?.to_string(),
+                        deps: p
+                            .get("dependencies")
+                            .and_then(|d| d.as_array())
+                            .map(|ds| {
+                                ds.iter()
+                                    .filter_map(|d| d.as_str())
+                                    .map(|d| {
+                                        let mut it = d.split_whitespace();
+                                        (
+                                            it.next().unwrap_or("").to_string(),
+                                            it.next().map(|s| s.to_string()),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Versions of `token` this package itself resolves, from its lockfile
+/// dependency edges. When the package is not in the lockfile (workspace
+/// root, stale lock), every locked copy is returned and the caller treats
+/// a mixture as ambiguous rather than picking the first.
+fn resolved_for(lock: &[LockPkg], package: Option<&str>, token: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |v: String, out: &mut Vec<String>| {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    if let Some(pkg) = package.and_then(|n| lock.iter().find(|p| p.name == n)) {
+        for (name, ver) in &pkg.deps {
+            if name == token {
+                if let Some(v) = ver.clone().or_else(|| sole_version(lock, token)) {
+                    push(v, &mut out);
+                }
+            }
+        }
+        return out;
+    }
+    for p in lock.iter().filter(|p| p.name == token) {
+        push(p.version.clone(), &mut out);
+    }
+    out
+}
+
+fn sole_version(lock: &[LockPkg], token: &str) -> Option<String> {
+    let mut it = lock.iter().filter(|p| p.name == token);
+    let first = it.next()?;
+    it.next().is_none().then(|| first.version.clone())
+}
+
+/// Versions of `token` reachable from `package` through lockfile edges.
+fn reachable_versions(lock: &[LockPkg], package: &str, token: &str) -> Vec<String> {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut stack: Vec<&LockPkg> = lock.iter().filter(|p| p.name == package).collect();
+    let mut out: Vec<String> = Vec::new();
+    while let Some(pkg) = stack.pop() {
+        if seen.contains(&(pkg.name.clone(), pkg.version.clone())) {
+            continue;
+        }
+        seen.push((pkg.name.clone(), pkg.version.clone()));
+        for (name, ver) in &pkg.deps {
+            for next in lock
+                .iter()
+                .filter(|p| &p.name == name && ver.as_ref().is_none_or(|v| v == &p.version))
+            {
+                if next.name == token && !out.contains(&next.version) {
+                    out.push(next.version.clone());
+                }
+                stack.push(next);
+            }
+        }
+    }
+    out
+}
+
+fn manual_note(
+    rule: &dyn Rule,
+    token: &str,
+    file: &str,
+    line: usize,
+    raw: &str,
+    explanation: &str,
+) -> Finding {
+    let _ = token;
+    Finding::new(
+        rule.id(),
+        rule.title(),
+        Severity::Low,
+        Confidence::Low,
+        Kind::ManualReview,
+        file,
+    )
+    .location(line, None, Some(raw))
+    .explanation(explanation)
+    .sources(&[
+        "https://crates.io/crates/stellar-xdr/30.0.0",
+        "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md",
+    ])
+    .recommendation(
+        "Confirm the copy that decodes ledger data is Protocol 30 (stellar-xdr 30.0.0+).",
+    )
+    .limitations("Manual review: not a proven production decoding defect.")
 }
 
 // ---------------------------------------------------------------------------
@@ -190,65 +646,73 @@ fn is_range(req: &str) -> bool {
 // Lockfile resolution
 // ---------------------------------------------------------------------------
 
-/// Walk up from the manifest's directory to the nearest `Cargo.lock`. Bounded so
-/// it cannot wander into unrelated projects; a workspace shares one lockfile.
-fn nearest_lockfile(manifest: &Path) -> Option<PathBuf> {
-    let mut dir = manifest.parent()?;
-    for _ in 0..32 {
-        let cand = dir.join("Cargo.lock");
-        if cand.is_file() {
-            return Some(cand);
+/// Find the Cargo.lock for a manifest without leaving the scan root. A
+/// workspace ancestor's lockfile wins over a stale nested one (Cargo
+/// ignores member lockfiles); otherwise the nearest lockfile at or above
+/// the manifest, up to and including the scan root.
+fn nearest_lockfile(ctx: &FileCtx) -> Option<String> {
+    // Fail closed without a canonical scan root: synthetic contexts never
+    // consult the filesystem. Every candidate (workspace manifest and
+    // lockfile) goes through `read_companion`, which rejects symlinks and
+    // anything canonicalizing outside the root before reading it.
+    let scan_root = ctx.scan_root.as_deref()?;
+    let start = ctx.abs_path.as_deref()?.parent()?;
+    let mut dirs: Vec<&Path> = Vec::new();
+    let mut dir = Some(start);
+    while let Some(d) = dir {
+        if !d.starts_with(scan_root) {
+            break;
         }
-        dir = dir.parent()?;
+        dirs.push(d);
+        if scan_root == d {
+            break;
+        }
+        dir = d.parent();
     }
-    None
-}
-
-/// Parse a Cargo.lock into `crate name -> version` for the packages it resolves.
-/// Handles lockfile v3 and v4 (`[[package]]` blocks). The first locked version
-/// of a crate wins.
-fn resolved_versions(path: &Path) -> Option<HashMap<String, String>> {
-    let content = std::fs::read_to_string(path).ok()?;
-    Some(parse_lockfile(&content))
-}
-
-fn parse_lockfile(content: &str) -> HashMap<String, String> {
-    let mut out: HashMap<String, String> = HashMap::new();
-    let mut cur_name: Option<String> = None;
-    let mut cur_ver: Option<String> = None;
-    for line in content.lines() {
-        let t = line.trim();
-        if t == "[[package]]" {
-            if let (Some(n), Some(v)) = (cur_name.take(), cur_ver.take()) {
-                out.entry(n).or_insert(v);
+    // Consult every candidate before resolving: a refused or malformed
+    // companion must be recorded for baseline protection even when an
+    // earlier candidate resolves. Resolution priority is unchanged.
+    let ancestors: Vec<Option<String>> = dirs
+        .iter()
+        .skip(1)
+        .map(|d| ctx.read_companion(&d.join("Cargo.toml")))
+        .collect();
+    let locks: Vec<Option<String>> = dirs
+        .iter()
+        .map(|d| ctx.read_companion(&d.join("Cargo.lock")))
+        .collect();
+    // Every consulted candidate, not only the selected lock: malformed
+    // or wrong-shape is a report error, never absence or resolution.
+    if ancestors
+        .iter()
+        .flatten()
+        .any(|t| toml::from_str::<toml::Value>(t).map_or(true, |v| !valid_cargo_manifest_shape(&v)))
+    {
+        ctx.mark_companion_error("consulted ancestor Cargo.toml is malformed or wrong-shape");
+    }
+    if locks.iter().flatten().any(|t| !valid_cargo_lock(t)) {
+        ctx.mark_companion_error("consulted Cargo.lock is malformed or wrong-shape (subset shape check, not a full Cargo schema) and was not trusted as resolution");
+    }
+    if ctx.companion_failed() {
+        return None;
+    }
+    for (i, ancestor) in ancestors.iter().enumerate() {
+        let is_workspace = ancestor
+            .as_deref()
+            .and_then(|t| toml::from_str::<toml::Value>(t).ok())
+            .is_some_and(|v| v.get("workspace").is_some());
+        if is_workspace {
+            if let Some(lock) = &locks[i + 1] {
+                // Selected but untrusted: no resolution, no stale fallback.
+                return valid_cargo_lock(lock).then(|| lock.clone());
             }
-            continue;
-        }
-        if let Some((k, v)) = kv(t) {
-            match k.as_str() {
-                "name" => cur_name = Some(v),
-                "version" => cur_ver = Some(v),
-                _ => {}
-            }
         }
     }
-    if let (Some(n), Some(v)) = (cur_name, cur_ver) {
-        out.entry(n).or_insert(v);
-    }
-    out
-}
-
-/// Parse `key = "value"` into (key, value); returns None otherwise.
-fn kv(line: &str) -> Option<(String, String)> {
-    let eq = line.find('=')?;
-    let key = line[..eq].trim().to_string();
-    let rest = line[eq + 1..].trim();
-    let v = extract_quoted(rest);
-    if key.is_empty() || v.is_empty() {
-        None
-    } else {
-        Some((key, v))
-    }
+    locks
+        .into_iter()
+        .flatten()
+        .next()
+        .filter(|t| valid_cargo_lock(t))
 }
 
 // ---------------------------------------------------------------------------
@@ -404,67 +868,11 @@ fn unresolvable_note(rule: &dyn Rule, token: &str, file: &str, line: usize, raw:
     .recommendation("Pin to the Protocol 30 release or confirm the resolved commit.")
 }
 
-/// Find the requirement for a dependency in Cargo.toml. Matches a bare key
-/// (`stellar-xdr = "..."`) and a renamed dependency
-/// (`stellar_xdr = { package = "stellar-xdr", version = "..." }`). Returns
-/// (1-based line, requirement-as-written). Renamed deps with no version field
-/// return the raw rhs so callers downgrade to manual review.
-fn find_req(ctx: &FileCtx, token: &str) -> Option<(usize, String)> {
-    for (i, line) in ctx.lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || !trimmed.contains('=') {
-            continue;
-        }
-        let eq = trimmed.find('=').unwrap();
-        // Dependency names cannot contain '.', but Cargo's field syntax can:
-        // `stellar-xdr.workspace = true` keeps the dependency name before the '.'.
-        let dep = trimmed[..eq]
-            .trim()
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_matches('"')
-            .to_lowercase();
-        let rhs = trimmed[eq + 1..].trim();
-
-        // Resolve the real crate name: `package = "..."` overrides the key.
-        let real_crate = extract_package(rhs).unwrap_or_else(|| dep.clone());
-        if !real_crate.eq_ignore_ascii_case(token) {
-            continue;
-        }
-
-        if rhs.starts_with('{') {
-            if let Some(v) = extract_version_field(rhs) {
-                return Some((i + 1, v));
-            }
-            return Some((i + 1, rhs.to_string()));
-        }
-        if rhs.starts_with('"') {
-            return Some((i + 1, extract_quoted(rhs)));
-        }
-        return Some((i + 1, rhs.to_string()));
-    }
-    None
-}
-
 fn extract_quoted(rhs: &str) -> String {
     let body = rhs.trim_start_matches('"');
     match body.find('"') {
         Some(end) => body[..end].to_string(),
         None => body.to_string(),
-    }
-}
-
-/// Extract `package = "..."` from a Cargo inline table.
-fn extract_package(table: &str) -> Option<String> {
-    let idx = table.find("package")?;
-    let rest = table[idx + "package".len()..].trim_start();
-    let rest = rest.strip_prefix('=')?.trim_start();
-    if rest.starts_with('"') {
-        Some(extract_quoted(rest))
-    } else {
-        None
     }
 }
 
@@ -488,99 +896,87 @@ mod tests {
         assert_eq!(extract_quoted("\"30.0.0\""), "30.0.0");
     }
 
-    #[test]
-    fn extract_package_reads_value() {
-        assert_eq!(
-            extract_package("{ package = \"stellar-xdr\", version = \"28.0.1\" }").as_deref(),
-            Some("stellar-xdr")
-        );
+    fn decls(src: &str) -> Vec<Decl> {
+        let ctx = FileCtx::from_source("Cargo.toml", src);
+        declarations(&ctx, &toml::from_str::<toml::Value>(src).unwrap())
     }
 
     #[test]
-    fn find_req_bare_string() {
-        let ctx = FileCtx::from_source("Cargo.toml", "[dependencies]\nstellar-xdr = \"28.0.1\"\n");
-        let (ln, req) = find_req(&ctx, "stellar-xdr").unwrap();
-        assert_eq!(ln, 2);
-        assert_eq!(req, "28.0.1");
-    }
-
-    #[test]
-    fn find_req_inline_table() {
-        let ctx = FileCtx::from_source(
-            "Cargo.toml",
+    fn declarations_bare_inline_renamed_and_prefix() {
+        let d = decls("[dependencies]\nstellar-xdr = \"28.0.1\"\n");
+        assert_eq!((d[0].line, d[0].req.as_str()), (2, "28.0.1"));
+        let d = decls(
             "[dependencies]\nstellar-xdr = { version = \"30.0.0\", features = [\"parse\"] }\n",
         );
-        let (ln, req) = find_req(&ctx, "stellar-xdr").unwrap();
-        assert_eq!(ln, 2);
-        assert_eq!(req, "30.0.0");
-    }
-
-    #[test]
-    fn find_req_renamed_dependency() {
-        let ctx = FileCtx::from_source(
-            "Cargo.toml",
+        assert_eq!(d[0].req, "30.0.0");
+        let d = decls(
             "[dependencies]\nstellar_xdr = { package = \"stellar-xdr\", version = \"28.0.1\" }\n",
         );
-        let (ln, req) = find_req(&ctx, "stellar-xdr").unwrap();
-        assert_eq!(req, "28.0.1");
-        assert_eq!(ln, 2);
-    }
-
-    #[test]
-    fn does_not_match_prefix_only_crate_name() {
-        let ctx = FileCtx::from_source(
-            "Cargo.toml",
-            "[dependencies]\nstellar-xdr-extra = \"1.0\"\n",
+        assert_eq!(
+            (d[0].token.as_str(), d[0].req.as_str()),
+            ("stellar-xdr", "28.0.1")
         );
-        assert!(find_req(&ctx, "stellar-xdr").is_none());
-    }
-
-    #[test]
-    fn find_req_git_dep_has_no_major() {
-        let ctx = FileCtx::from_source(
-            "Cargo.toml",
+        assert!(decls("[dependencies]\nstellar-xdr-extra = \"1.0\"\n").is_empty());
+        let d = decls(
             "[dependencies]\nstellar-xdr = { git = \"https://github.com/stellar/stellar-xdr\" }\n",
         );
-        let (_ln, req) = find_req(&ctx, "stellar-xdr").unwrap();
-        assert!(cargo_major_version(&req).is_none());
+        assert!(matches!(
+            classify_manifest(&d[0].req),
+            ManifestReq::Unresolvable
+        ));
+        let d = decls("[dependencies]\nstellar-xdr.workspace = true\n");
+        assert!(matches!(
+            classify_manifest(&d[0].req),
+            ManifestReq::Unresolvable
+        ));
     }
 
     #[test]
-    fn parse_lockfile_reads_versions() {
-        let lock = "version = 4\n\n[[package]]\nname = \"stellar-xdr\"\nversion = \"28.0.1\"\nsource = \"registry+https://example\"\nchecksum = \"abc\"\n\n[[package]]\nname = \"other\"\nversion = \"1.2.3\"\n";
-        let map = parse_lockfile(lock);
-        assert_eq!(map.get("stellar-xdr").map(String::as_str), Some("28.0.1"));
-        assert_eq!(map.get("other").map(String::as_str), Some("1.2.3"));
-    }
-
-    #[test]
-    fn parse_lockfile_ignores_dependency_entries() {
-        let lock = "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"stellar-xdr 28.0.1\",\n \"serde 1.0.0\",\n]\n";
-        let map = parse_lockfile(lock);
-        assert_eq!(map.get("app").map(String::as_str), Some("0.1.0"));
-        assert!(!map.contains_key("stellar-xdr"));
-    }
-
-    #[test]
-    fn parse_lockfile_first_version_of_a_crate_wins() {
-        // A lockfile may list multiple versions of a crate; we honor the first
-        // one encountered (documented behavior; the actually-resolved version for
-        // a given package requires dependency-edge analysis).
-        let lock = "[[package]]\nname = \"stellar-xdr\"\nversion = \"30.0.0\"\nsource = \"registry+https://example\"\n\n[[package]]\nname = \"stellar-xdr\"\nversion = \"28.0.1\"\nsource = \"registry+https://example\"\n";
-        let map = parse_lockfile(lock);
-        assert_eq!(map.get("stellar-xdr").map(String::as_str), Some("30.0.0"));
-    }
-
-    #[test]
-    fn find_req_workspace_field_syntax() {
-        // `stellar-xdr.workspace = true` (field syntax, not the table form).
+    fn cargo_table_syntax_is_detected() {
+        // Audit defect: `[dependencies.stellar-xdr]` was missed entirely.
         let ctx = FileCtx::from_source(
             "Cargo.toml",
-            "[dependencies]\nstellar-xdr.workspace = true\n",
+            "[package]\nname = \"app\"\n\n[dependencies.stellar-xdr]\nversion = \"28.0.1\"\n",
         );
-        let (_ln, req) = find_req(&ctx, "stellar-xdr").unwrap();
-        assert_eq!(req, "true");
-        assert!(cargo_major_version(&req).is_none());
+        let f = DependencyRule.scan(&ctx);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].severity, Severity::High);
+        assert_eq!(f[0].line, Some(4));
+    }
+
+    #[test]
+    fn multiple_declarations_normal_new_dev_old() {
+        let ctx = FileCtx::from_source(
+            "Cargo.toml",
+            "[dependencies]\nstellar-xdr = \"30.0.0\"\n\n[dev-dependencies]\nstellar-xdr = \"28.0.1\"\n",
+        );
+        let f = DependencyRule.scan(&ctx);
+        assert_eq!(f.len(), 1, "only the dev copy: {f:?}");
+        assert_eq!(f[0].severity, Severity::Low);
+        assert_eq!(f[0].kind, Kind::ManualReview);
+        assert_eq!(f[0].line, Some(5));
+    }
+
+    #[test]
+    fn target_and_workspace_declarations_are_read() {
+        let d = decls("[workspace.dependencies]\nsoroban-sdk = \"29.0.1\"\n\n[target.'cfg(unix)'.dependencies]\nstellar-xdr = \"28.0.1\"\n");
+        assert_eq!(d.len(), 2);
+    }
+
+    #[test]
+    fn lock_packages_keep_every_version_and_edges() {
+        // Pre-audit: first locked version won, order-dependently.
+        let lock = "version = 4\n\n[[package]]\nname = \"xdr2json\"\nversion = \"0.1.0\"\ndependencies = [\"stellar-xdr 30.0.0\"]\n\n[[package]]\nname = \"other\"\nversion = \"0.1.0\"\ndependencies = [\"stellar-xdr 28.0.0\"]\n\n[[package]]\nname = \"stellar-xdr\"\nversion = \"28.0.0\"\n\n[[package]]\nname = \"stellar-xdr\"\nversion = \"30.0.0\"\n";
+        let pkgs = parse_lock_packages(lock);
+        assert_eq!(
+            resolved_for(&pkgs, Some("xdr2json"), "stellar-xdr"),
+            vec!["30.0.0"]
+        );
+        assert_eq!(
+            resolved_for(&pkgs, Some("other"), "stellar-xdr"),
+            vec!["28.0.0"]
+        );
+        assert_eq!(resolved_for(&pkgs, None, "stellar-xdr").len(), 2);
     }
 
     #[test]
