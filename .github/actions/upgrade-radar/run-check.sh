@@ -7,10 +7,14 @@
 # literal.
 #
 # Contract: CLI 0 -> status=clean, step succeeds; CLI 1 ->
-# status=findings, step succeeds (findings are a valid result, not an
-# infrastructure failure; consumers gate on the outputs); CLI 2 or any
-# other code -> status=error, step fails with exit 2. Invalid input and
-# a missing executable also fail closed with status=error.
+# status=findings, and the step fails with exit 1 by default
+# (RADAR_FAIL_ON_FINDINGS=true, the Action default) unless the consumer
+# explicitly opts out with fail-on-findings=false, in which case the
+# step succeeds and the outputs carry the result; CLI 2 or any other
+# code -> status=error, step always fails with exit 2, opt-out or not.
+# Invalid input (including a fail-on-findings value other than exactly
+# true/false) and a missing executable also fail closed with
+# status=error.
 set -u
 
 binary="${RADAR_BINARY:-${TOOL_ROOT:-}/target/release/stellar-upgrade-radar}"
@@ -27,6 +31,11 @@ fail() {
   emit 2 error
   exit 2
 }
+
+case "${RADAR_FAIL_ON_FINDINGS:-}" in
+  true|false) ;;
+  *) fail "unsupported fail-on-findings (expected exactly true or false)" ;;
+esac
 
 case "${RADAR_MIN_SEVERITY:-}" in
   info|low|medium|high|critical) ;;
@@ -52,8 +61,12 @@ case "$code" in
     emit 0 clean
     ;;
   1)
-    echo "::warning::stellar-upgrade-radar: findings at/above the threshold"
     emit 1 findings
+    if [ "$RADAR_FAIL_ON_FINDINGS" = "true" ]; then
+      echo "::error::stellar-upgrade-radar: findings at/above the threshold (set fail-on-findings: false to report without failing)"
+      exit 1
+    fi
+    echo "::warning::stellar-upgrade-radar: findings at/above the threshold (fail-on-findings is false)"
     ;;
   *)
     echo "::error::stellar-upgrade-radar: incomplete or errored scan (not a clean result)"

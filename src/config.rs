@@ -13,7 +13,9 @@
 //!
 //! Path patterns are matched against the finding's repo-relative path
 //! (`file` in the report). `*` matches any run of characters except `/`,
-//! `**` matches any run including `/`, and a pattern ending in `/` matches
+//! `**` matches any run including `/` (a `**/` segment matches zero or more
+//! complete directory segments, so `**/foo.rs` never matches `xfoo.rs`), and
+//! a pattern ending in `/` matches
 //! every file under that directory. A pattern without wildcards matches
 //! exactly one path.
 //!
@@ -156,7 +158,8 @@ impl Config {
 /// Match a repo-relative path against a suppression pattern.
 ///
 /// - `*` matches any run of characters except `/`
-/// - `**` matches any run of characters including `/`
+/// - `**` matches any run of characters including `/`; as a whole segment,
+///   `**/` matches zero or more complete directory segments
 /// - a pattern ending in `/` matches every path under that directory
 /// - anything else must match the whole path exactly
 pub fn path_matches(pattern: &str, path: &str) -> bool {
@@ -180,7 +183,7 @@ enum GlobToken {
     Star,
     /// `**`: any run including `/`.
     GlobStar,
-    /// `**/`: any run, with the slash also allowed to match zero directories.
+    /// `**/` as a whole segment: zero or more complete directory segments.
     GlobStarSlash,
 }
 
@@ -188,7 +191,9 @@ fn glob_tokens(pattern: &[u8]) -> Vec<GlobToken> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < pattern.len() {
-        if pattern[i..].starts_with(b"**/") {
+        // `**/` is only the zero-or-more-directories token when the `**`
+        // starts a segment; mid-segment (`a**/b`) the slash stays literal.
+        if pattern[i..].starts_with(b"**/") && (i == 0 || pattern[i - 1] == b'/') {
             out.push(GlobToken::GlobStarSlash);
             i += 3;
         } else if pattern[i..].starts_with(b"**") {
@@ -250,11 +255,14 @@ fn glob_match_counted(pattern: &[u8], text: &[u8]) -> (bool, usize) {
                     }
                 }
                 GlobToken::GlobStarSlash => {
-                    // Zero directories (slash skipped), slash consumed, or
-                    // keep consuming any character including `/`.
-                    dp[t + 1][i] = true;
-                    if i < n && text[i] == b'/' {
-                        dp[t + 1][i + 1] = true;
+                    // Exit only on a segment boundary: the start of the
+                    // path, or just after a `/` (the entry position of a
+                    // mid-pattern `**/` is itself just after the literal
+                    // `/` before it, so zero directories still works).
+                    // Exiting anywhere let `**/foo.rs` consume the `x` of
+                    // `xfoo.rs` and then skip the slash.
+                    if i == 0 || text[i - 1] == b'/' {
+                        dp[t + 1][i] = true;
                     }
                     if i < n {
                         dp[t][i + 1] = true;
@@ -398,6 +406,65 @@ mod tests {
         assert!(!path_matches("a?c", "abc"));
         let huge = "*".repeat(MAX_GLOB_PATTERN_BYTES + 1);
         assert!(!path_matches(&huge, "anything.rs"));
+    }
+
+    #[test]
+    fn globstar_slash_respects_segment_boundaries() {
+        // P1 regression: `**/foo.rs` also ignored/suppressed `xfoo.rs`,
+        // because the token could consume `x` and then skip its slash.
+        assert!(path_matches("**/foo.rs", "foo.rs"));
+        assert!(path_matches("**/foo.rs", "dir/foo.rs"));
+        assert!(path_matches("**/foo.rs", "a/b/c/foo.rs"));
+        assert!(!path_matches("**/foo.rs", "xfoo.rs"));
+        assert!(!path_matches("**/foo.rs", "dir/xfoo.rs"));
+        assert!(!path_matches("**/foo.rs", "a/b/xfoo.rs"));
+        assert!(!path_matches("**/foo.rs", "foo.rs.bak"));
+        assert!(!path_matches("**/foo.rs", "dirfoo.rs"));
+        // Mid-pattern segment: zero, one, and many directories, but the
+        // following segment must still start on a boundary.
+        assert!(path_matches("a/**/b.rs", "a/b.rs"));
+        assert!(path_matches("a/**/b.rs", "a/x/b.rs"));
+        assert!(path_matches("a/**/b.rs", "a/x/y/b.rs"));
+        assert!(!path_matches("a/**/b.rs", "a/xb.rs"));
+        assert!(!path_matches("a/**/b.rs", "a/x/yb.rs"));
+        assert!(!path_matches("a/**/b.rs", "xa/b.rs"));
+        // Repeated globstar segments keep the same boundary rule.
+        assert!(path_matches("**/**/foo.rs", "foo.rs"));
+        assert!(path_matches("**/**/foo.rs", "a/b/foo.rs"));
+        assert!(!path_matches("**/**/foo.rs", "a/xfoo.rs"));
+        // Leading separator (paths are normally repo-relative, but the
+        // matcher must not widen on an absolute-looking path either).
+        assert!(path_matches("**/foo.rs", "/foo.rs"));
+        assert!(path_matches("**/foo.rs", "/dir/foo.rs"));
+        assert!(!path_matches("**/foo.rs", "/xfoo.rs"));
+        assert!(!path_matches("/**/foo.rs", "dir/foo.rs"));
+        assert!(path_matches("/**/foo.rs", "/dir/foo.rs"));
+        // Mid-segment `**` keeps its literal slash: no zero-directory skip.
+        assert!(path_matches("a**/b.rs", "a/b.rs"));
+        assert!(path_matches("a**/b.rs", "ax/y/b.rs"));
+        assert!(!path_matches("a**/b.rs", "ab.rs"));
+        assert!(!path_matches("a**/b.rs", "axb.rs"));
+        // Without a slash, `**` is still documented as any run.
+        assert!(path_matches("**foo.rs", "xfoo.rs"));
+        assert!(path_matches("src/**", "src/xfoo.rs"));
+        assert!(!path_matches("src/**", "srcx/foo.rs"));
+    }
+
+    #[test]
+    fn suppression_globstar_does_not_widen_to_sibling_name() {
+        let cfg: Config = toml::from_str("[suppress]\npaths = [\"**/foo.rs\"]\n").unwrap();
+        assert_eq!(
+            cfg.suppression_reason(&finding("SUR-1002", "dir/foo.rs")),
+            Some("config: path **/foo.rs".to_string())
+        );
+        assert_eq!(
+            cfg.suppression_reason(&finding("SUR-1002", "xfoo.rs")),
+            None
+        );
+        assert_eq!(
+            cfg.suppression_reason(&finding("SUR-1002", "dir/xfoo.rs")),
+            None
+        );
     }
 
     #[test]

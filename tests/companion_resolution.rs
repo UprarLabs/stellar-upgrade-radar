@@ -274,3 +274,76 @@ fn unreadable_companion_is_error_not_absent() {
     );
     assert!(stdout.contains("package-lock.json"), "{stdout}");
 }
+
+#[test]
+fn or_constraint_multiline_python_and_unsupported_errors() {
+    // The false-clean: a Ready first alternative must not hide an old one.
+    let dir = project("or");
+    write(
+        &dir,
+        "package.json",
+        "{\"dependencies\":{\"@stellar/stellar-sdk\":\"17.3.0 || 12.0.0\"}}\n",
+    );
+    let (r, _) = scan(&dir);
+    assert_eq!(sur(&r).len(), 1, "{:?}", r.findings);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+    // Unsupported specifier: typed report error + protected file, and a
+    // baseline refresh preserves the old entry instead of going clean.
+    write(
+        &dir,
+        "package.json",
+        "{\"dependencies\":{\"@stellar/stellar-sdk\":\"latest\",\"react\":\"latest\"}}\n",
+    );
+    let bl = dir.join(".upgrade-radar.baseline.json");
+    fs::write(&bl, "{\"version\":1,\"findings\":[{\"rule_id\":\"SUR-1002\",\"file\":\"package.json\",\"line\":1,\"snippet\":\"old-entry\"}]}\n").unwrap();
+    let (r, m) = scan(&dir);
+    assert!(!r.errors.is_empty(), "unsupported must error");
+    assert!(m.protected_files.contains("package.json"));
+    let old = Baseline::load(&bl).unwrap();
+    let (merged, preserved) = Baseline::merged_refresh(
+        old.as_ref(),
+        &r.findings,
+        &r.skipped,
+        m.source_files_scanned,
+        &m.protected_files,
+        m.scope_incomplete,
+    )
+    .unwrap();
+    assert_eq!(preserved, 1);
+    assert_eq!(merged.len(), 1);
+
+    // Common multiline Python array is a finding, not a silent skip.
+    let dir = project("pymulti");
+    write(
+        &dir,
+        "pyproject.toml",
+        "[project]\nname = \"app\"\ndependencies = [\n  \"requests>=2\",\n  \"stellar-sdk>=10\",\n]\n",
+    );
+    let (r, _) = scan(&dir);
+    assert_eq!(sur(&r).len(), 1, "{:?}", r.findings);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+    // Unintelligible Stellar declarations error across ecosystems;
+    // ordinary non-Stellar manifests stay clean.
+    write(
+        &dir,
+        "pyproject.toml",
+        "[project]\ndependencies = [\"stellar-sdk>=\"]\n",
+    );
+    write(
+        &dir,
+        "go/go.mod",
+        "module m\nrequire github.com/stellar/go-stellar-sdk\n",
+    );
+    write(
+        &dir,
+        "mix/mix.exs",
+        "defp deps do [{:stellar_sdk, @stellar_version}] end\n",
+    );
+    let (r, m) = scan(&dir);
+    assert_eq!(r.errors.len(), 3, "{:?}", r.errors);
+    for f in ["pyproject.toml", "go/go.mod", "mix/mix.exs"] {
+        assert!(m.protected_files.contains(f), "{f}");
+    }
+}

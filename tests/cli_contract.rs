@@ -222,3 +222,71 @@ fn input_safety_spaces_metacharacters_leading_dash() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn sdk_constraint_and_declaration_exits() {
+    // An old `||` alternative is a finding (1), never the false-clean 0.
+    let dir = project("or-old");
+    write(
+        &dir,
+        "package.json",
+        "{\"dependencies\":{\"@stellar/stellar-sdk\":\"17.3.0 || 12.0.0\"}}\n",
+    );
+    assert_eq!(check(&dir, &[]).0, 1);
+    // Every alternative on the verified line stays clean, odd non-Stellar
+    // specifiers included.
+    write(
+        &dir,
+        "package.json",
+        "{\"dependencies\":{\"@stellar/stellar-sdk\":\"^17.3.0 || ~17.5.0\",\"react\":\"latest\"}}\n",
+    );
+    assert_eq!(check(&dir, &[]).0, 0);
+
+    // Unsupported Stellar constraint: error 2, and a baseline refresh is
+    // refused byte-identical rather than recording a clean project.
+    write(
+        &dir,
+        "package.json",
+        "{\"dependencies\":{\"@stellar/stellar-sdk\":\"latest\"}}\n",
+    );
+    let (code, out, _) = check(&dir, &[]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("ERROR:"), "{out}");
+    let (bl, before) = old_baseline(&dir, "package.json");
+    assert_eq!(check(&dir, &["--baseline-write"]).0, 2);
+    assert_eq!(fs::read(&bl).unwrap(), before, "baseline preserved");
+
+    // Common multiline Python array: finding 1; unintelligible: error 2.
+    let dir = project("py-multi");
+    write(
+        &dir,
+        "pyproject.toml",
+        "[project]\ndependencies = [\n  \"requests>=2\",\n  \"stellar-sdk>=10\",\n]\n",
+    );
+    assert_eq!(check(&dir, &[]).0, 1);
+    write(
+        &dir,
+        "pyproject.toml",
+        "[project]\ndependencies = [\"stellar-sdk>=\"]\n",
+    );
+    let (bl, before) = old_baseline(&dir, "pyproject.toml");
+    assert_eq!(check(&dir, &[]).0, 2);
+    assert_eq!(check(&dir, &["--baseline-write"]).0, 2);
+    assert_eq!(fs::read(&bl).unwrap(), before, "baseline preserved");
+
+    // Go/Elixir unintelligible Stellar declarations also exit 2.
+    let dir = project("go-ex");
+    write(
+        &dir,
+        "go.mod",
+        "module m\nrequire github.com/stellar/go-stellar-sdk\n",
+    );
+    assert_eq!(check(&dir, &[]).0, 2);
+    fs::remove_file(dir.join("go.mod")).unwrap();
+    write(
+        &dir,
+        "mix.exs",
+        "defp deps do [{:stellar_sdk, @stellar_version}] end\n",
+    );
+    assert_eq!(check(&dir, &[]).0, 2);
+}
